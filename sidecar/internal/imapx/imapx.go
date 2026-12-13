@@ -160,6 +160,23 @@ type Status struct {
 // ErrAuth is returned when the server rejects the credentials.
 var ErrAuth = errors.New("authentication failed")
 
+// Connection limits of one account. Dovecot refuses a user more than
+// mail_max_userip_connections (default 10) sessions from one IP, and the Node
+// side needs a connection of its own now and then (writes, the connection
+// test), so an account never has more than maxPoolConns+MaxWatchConns = 7 open
+// at once. The two kinds have separate budgets: a watcher keeps its connection
+// for hours and needs a pooled one to sync, so one shared budget would let
+// watchers starve RPCs or leave watchers waiting for RPCs. Callers over a limit
+// wait for a connection to be released and give up with their context.
+const (
+	// maxPoolConns bounds the connections lent to RPCs and background syncs: in
+	// use, being dialed, parked for reuse, or still closing.
+	maxPoolConns = 3
+	// MaxWatchConns bounds the dedicated IDLE/poll connections, one per watched
+	// folder (the engine watches at most this many folders per mailbox).
+	MaxWatchConns = 4
+)
+
 // Account is a pooled set of connections for one mailbox.
 type Account struct {
 	creds  Creds
@@ -175,6 +192,11 @@ type Account struct {
 	noID     bool                              // do not send the IMAP ID command before login
 	okLogged bool                              // the first successful login was logged
 	relay    *relayCfg                         // when set, TLS is terminated by the Node server behind a unix socket
+
+	// Connection budget (guarded by mu); see maxPoolConns and MaxWatchConns.
+	open     int           // pooled connections that exist: in use, being dialed, parked or still closing
+	watching int           // watch connections that exist, same states
+	changed  chan struct{} // closed when a connection is parked or a slot freed; nil while nobody waits
 }
 
 type conn struct {
@@ -246,13 +268,68 @@ func (a *Account) Close() {
 	a.idle = nil
 	a.mu.Unlock()
 	for _, c := range idle {
-		closeAsync(c.c)
+		a.discard(c)
 	}
 }
 
 // closeAsync closes a client without ever blocking the caller (Client.Close
 // waits for the decoder goroutine).
 func closeAsync(c *imapclient.Client) { go func() { _ = c.Close() }() }
+
+// discard closes a pooled connection without blocking the caller and frees its
+// slot once it is closed, so the limit holds while connections are replaced.
+func (a *Account) discard(c *conn) {
+	go func() {
+		_ = c.c.Close()
+		a.free(&a.open)
+	}()
+}
+
+// waitChanLocked returns the channel signalLocked will close. The caller holds
+// a.mu and waits for the channel (or its context) after unlocking.
+func (a *Account) waitChanLocked() chan struct{} {
+	if a.changed == nil {
+		a.changed = make(chan struct{})
+	}
+	return a.changed
+}
+
+// signalLocked wakes every caller waiting for a connection or a slot; they
+// look again and the first ones win. The caller holds a.mu.
+func (a *Account) signalLocked() {
+	if a.changed != nil {
+		close(a.changed)
+		a.changed = nil
+	}
+}
+
+// reserve takes one of the limit slots counted in *n (a.open or a.watching),
+// waiting for one to be freed when they are all taken.
+func (a *Account) reserve(ctx context.Context, n *int, limit int) error {
+	for {
+		a.mu.Lock()
+		if *n < limit {
+			*n++
+			a.mu.Unlock()
+			return nil
+		}
+		wake := a.waitChanLocked()
+		a.mu.Unlock()
+		select {
+		case <-wake:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// free gives back a slot counted in *n.
+func (a *Account) free(n *int) {
+	a.mu.Lock()
+	*n--
+	a.signalLocked()
+	a.mu.Unlock()
+}
 
 // SetOnAuthFailed registers a callback invoked when the account latches.
 func (a *Account) SetOnAuthFailed(f func()) {
@@ -283,7 +360,7 @@ func (a *Account) latchAuth() {
 	a.idle = nil
 	a.mu.Unlock()
 	for _, c := range idle {
-		closeAsync(c.c)
+		a.discard(c)
 	}
 	if !was && cb != nil {
 		cb()
@@ -305,20 +382,44 @@ func isAuthRejection(err error) bool {
 	return true
 }
 
-func (a *Account) dial(ctx context.Context) (*conn, error) {
-	cl, err := a.dialClient(ctx, nil)
-	if err != nil {
-		return nil, err
+// dialClient connects, logs in and returns the client. It refuses to contact
+// the server while the auth latch is set or a cooldown runs, and it never
+// logs in while another login of the account is in flight (see
+// AuthGuard.begin): it waits for that one and fails with its error if it failed.
+func (a *Account) dialClient(ctx context.Context, h *imapclient.UnilateralDataHandler) (*imapclient.Client, error) {
+	for {
+		f, err := a.guard.begin(ctx)
+		if f != nil {
+			return a.login(ctx, h, f)
+		}
+		if err != nil {
+			return nil, err
+		}
+		// The login we waited for succeeded. There is no pool to look in on
+		// this path, so log in ourselves.
 	}
-	return &conn{c: cl, fresh: true}, nil
 }
 
-// dialClient connects, logs in and returns the client. It refuses to contact
-// the server while the auth latch is set.
-func (a *Account) dialClient(ctx context.Context, h *imapclient.UnilateralDataHandler) (*imapclient.Client, error) {
-	if err := a.guard.admit(); err != nil {
-		return nil, err
+// sharedFailure is the error callers waiting for a failed login fail with: the
+// login's own error, unless it only reflects the end of the leader's context,
+// which says nothing about the server or the credentials (they try themselves).
+func sharedFailure(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return nil
 	}
+	return err
+}
+
+// login connects and logs in as the holder of the reservation f, which it
+// ends with the outcome.
+func (a *Account) login(ctx context.Context, h *imapclient.UnilateralDataHandler, f *loginFlight) (cl *imapclient.Client, err error) {
+	defer func() { a.guard.end(f, sharedFailure(ctx, err)) }()
+	return a.connect(ctx, h)
+}
+
+// connect dials, authenticates and records the outcome with the guard (a
+// refusal is a strike, a success clears them).
+func (a *Account) connect(ctx context.Context, h *imapclient.UnilateralDataHandler) (*imapclient.Client, error) {
 	cr := a.Creds()
 	if cr.IP == "" {
 		return nil, errors.New("no pinned ip for mailbox")
@@ -440,38 +541,81 @@ func (a *Account) logLoginFailure(cr Creds, method string, err error, rejection 
 	logf("imap login error host=%s method=%q error=%q auth_rejection=%t %s", cr.Host, method, cr.Redact(err.Error()), rejection, di.describe(cr))
 }
 
-func (a *Account) acquire(ctx context.Context) (*conn, bool, error) {
-	a.mu.Lock()
+// takeIdleLocked pops a parked connection the server has not dropped. The
+// caller holds a.mu.
+func (a *Account) takeIdleLocked() *conn {
 	for len(a.idle) > 0 {
 		c := a.idle[len(a.idle)-1]
 		a.idle = a.idle[:len(a.idle)-1]
 		select {
 		case <-c.c.Closed():
+			a.open-- // dropped while parked: its slot is free again
+			a.signalLocked()
 			continue
 		default:
 		}
-		a.mu.Unlock()
-		return c, true, nil
+		return c
 	}
-	a.mu.Unlock()
-	c, err := a.dial(ctx)
-	return c, false, err
+	return nil
+}
+
+// acquire returns a connection for one operation: a parked one if there is
+// one, else a newly logged-in one. At most maxPoolConns exist; callers over
+// that wait for a release (or their context). New logins are single-flight per
+// account, so a burst of callers that all need a connection makes one login at
+// a time, and none at all when the one in flight was refused.
+func (a *Account) acquire(ctx context.Context) (*conn, bool, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		a.mu.Lock()
+		if c := a.takeIdleLocked(); c != nil {
+			a.mu.Unlock()
+			return c, true, nil
+		}
+		if a.open >= maxPoolConns {
+			wake := a.waitChanLocked()
+			a.mu.Unlock()
+			select {
+			case <-wake:
+				continue
+			case <-ctx.Done():
+				return nil, false, ctx.Err()
+			}
+		}
+		a.open++
+		a.mu.Unlock()
+		f, err := a.guard.begin(ctx)
+		if f == nil {
+			a.free(&a.open)
+			if err != nil {
+				return nil, false, err
+			}
+			continue // the login we waited for succeeded: a connection may be parked by now
+		}
+		cl, err := a.login(ctx, nil, f)
+		if err != nil {
+			a.free(&a.open)
+			return nil, false, err
+		}
+		return &conn{c: cl, fresh: true}, false, nil
+	}
 }
 
 func (a *Account) release(c *conn, ok bool) {
 	c.fresh = false
-	if !ok {
-		closeAsync(c.c)
-		return
-	}
-	a.mu.Lock()
-	if a.closed || a.guard.Latched() || len(a.idle) >= 2 {
+	if ok {
+		a.mu.Lock()
+		if !a.closed && !a.guard.Latched() {
+			a.idle = append(a.idle, c)
+			a.signalLocked()
+			a.mu.Unlock()
+			return
+		}
 		a.mu.Unlock()
-		closeAsync(c.c)
-		return
 	}
-	a.idle = append(a.idle, c)
-	a.mu.Unlock()
+	a.discard(c)
 }
 
 // Verify opens a connection (login included) and parks it in the pool.

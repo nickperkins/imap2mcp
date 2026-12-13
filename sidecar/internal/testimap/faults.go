@@ -25,6 +25,9 @@ type faults struct {
 	blocked        atomic.Bool
 	hideIdle       atomic.Bool
 	idleLimit      atomic.Int64 // ns; the server kills a connection that stays in IDLE this long
+	loginDelay     atomic.Int64 // ns; every login attempt takes this long to be answered
+	loginActive    atomic.Int64 // login attempts being processed right now
+	loginActiveMax atomic.Int64 // most login attempts that were ever processed at once
 
 	accepted      atomic.Int64
 	logins        atomic.Int64
@@ -68,6 +71,11 @@ func (f *faults) SetHideIdle(v bool) { f.hideIdle.Store(v) }
 // SetIdleLimit makes the server drop a connection that stays in IDLE longer
 // than d (a provider's IDLE deadline); 0 disables.
 func (f *faults) SetIdleLimit(d time.Duration) { f.idleLimit.Store(int64(d)) }
+
+// SetLoginDelay makes the server take d to answer every login attempt (LOGIN or
+// AUTHENTICATE), counted as soon as it arrives. Attempts that start together
+// then overlap for sure; 0 disables.
+func (f *faults) SetLoginDelay(d time.Duration) { f.loginDelay.Store(int64(d)) }
 
 // DropAll closes every open connection (network drop / server restart).
 func (f *faults) DropAll() {
@@ -115,6 +123,11 @@ func (f *faults) AuthAttempts() int64 { return f.authAttempts.Load() }
 // Logins is the number of login attempts seen, via LOGIN or AUTHENTICATE
 // (successful or not).
 func (f *faults) Logins() int64 { return f.logins.Load() }
+
+// MaxConcurrentLogins is the most login attempts that were ever being
+// processed at the same time. Only attempts that take time (SetLoginDelay)
+// can overlap.
+func (f *faults) MaxConcurrentLogins() int64 { return f.loginActiveMax.Load() }
 
 // LoginFailures is the number of rejected login attempts (LOGIN or AUTHENTICATE).
 func (f *faults) LoginFailures() int64 { return f.loginFailures.Load() }
@@ -234,6 +247,17 @@ func (s *faultSession) attempt(user, pass string, extraReject bool) error {
 	f.timesMu.Lock()
 	f.loginTimes = append(f.loginTimes, time.Now())
 	f.timesMu.Unlock()
+	n := f.loginActive.Add(1)
+	defer f.loginActive.Add(-1)
+	for {
+		m := f.loginActiveMax.Load()
+		if n <= m || f.loginActiveMax.CompareAndSwap(m, n) {
+			break
+		}
+	}
+	if d := time.Duration(f.loginDelay.Load()); d > 0 {
+		time.Sleep(d)
+	}
 	if f.rejectLogin.Load() || extraReject {
 		f.loginFailures.Add(1)
 		return imapserver.ErrAuthFailed
