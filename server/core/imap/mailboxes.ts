@@ -4,8 +4,8 @@ import { getDb } from "../db/database.js";
 import { encrypt, decrypt } from "./crypto.js";
 import { CredentialDecryptError } from "./credentialError.js";
 import { assertHostAllowed } from "./ssrf.js";
-import { clearMailboxAuthFailure } from "./client.js";
-import { retryMailbox } from "../sidecar/index.js";
+import { clearMailboxAuthFailure, forgetMailboxImap } from "./client.js";
+import { closeMailbox, reconfigureMailbox } from "../sidecar/index.js";
 import { log } from "../log.js";
 import { credFingerprint } from "../credFingerprint.js";
 
@@ -66,28 +66,62 @@ export function createMailbox(i: MailboxInput): Mailbox {
   return getMailbox(id)!;
 }
 
-/** Empty password keeps the stored one. Changing host/username/port resets the Drafts folder. */
-export function updateMailbox(id: string, i: Omit<MailboxInput, "password"> & { password?: string }): boolean {
+/** The input of an edit is not acceptable for the mailbox as it is stored (a 400 for the admin API). */
+export class MailboxInputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MailboxInputError";
+  }
+}
+
+export const PASSWORD_REQUIRED_FOR_TARGET_CHANGE = "Enter the password again when you change the host, port or username";
+
+/** Host (trimmed, case-insensitive), port or username differs from the stored mailbox. */
+export function mailboxTargetChanged(cur: Mailbox, i: { host: string; port: number; username: string }): boolean {
+  return cur.imap_host.toLowerCase() !== i.host.trim().toLowerCase() || cur.imap_port !== i.port || cur.imap_username !== i.username;
+}
+
+/**
+ * Empty password keeps the stored one, but only while host, port and username stay the same: the stored password
+ * must never be sent to a target the admin just typed (throws MailboxInputError). Changing host/username/port
+ * resets the Drafts folder.
+ *
+ * A new password or target replaces the credentials in the sidecar: it is closed first (so a retry cannot use the old
+ * password) and again after the row changed (to drop a session a concurrent call opened in between); the TLS relay
+ * refuses the mailbox's dials until then, so the old password never reaches a new host.
+ */
+export async function updateMailbox(id: string, i: Omit<MailboxInput, "password"> & { password?: string }): Promise<boolean> {
   const db = getDb();
   const cur = getMailbox(id);
   if (!cur) return false;
-  const changedTarget = cur.imap_host !== i.host.trim() || cur.imap_port !== i.port || cur.imap_username !== i.username;
-  db.transaction(() => {
-    db.prepare("UPDATE mailboxes SET label = ?, imap_host = ?, imap_port = ?, imap_username = ?, drafts_folder = CASE WHEN ? THEN NULL ELSE drafts_folder END WHERE id = ?")
-      .run(i.label, i.host.trim(), i.port, i.username, changedTarget ? 1 : 0, id);
-    if (i.password) db.prepare("UPDATE mailboxes SET imap_password_enc = ? WHERE id = ?").run(encrypt(i.password, aad(id)), id);
-  })();
-  if (i.password || changedTarget) {
-    // New credentials/target: clear BOTH auth-failure latches (Node pool + sidecar) so attempts resume. Never throws.
+  const changedTarget = mailboxTargetChanged(cur, i);
+  if (changedTarget && !i.password) throw new MailboxInputError(PASSWORD_REQUIRED_FOR_TARGET_CHANGE);
+  const host = changedTarget ? i.host.trim() : cur.imap_host; // a case-only difference is not a change: keep the stored spelling
+  const apply = () => {
+    db.transaction(() => {
+      db.prepare("UPDATE mailboxes SET label = ?, imap_host = ?, imap_port = ?, imap_username = ?, drafts_folder = CASE WHEN ? THEN NULL ELSE drafts_folder END WHERE id = ?")
+        .run(i.label, host, i.port, i.username, changedTarget ? 1 : 0, id);
+      if (i.password) db.prepare("UPDATE mailboxes SET imap_password_enc = ? WHERE id = ?").run(encrypt(i.password, aad(id)), id);
+    })();
+  };
+  if (!i.password && !changedTarget) { apply(); return true; }
+  await reconfigureMailbox(id, () => {
+    apply();
+    // New credentials/target: clear the Node pool (connections, backoff, latches); the sidecar latch goes with its close.
     clearMailboxAuthFailure(id);
-    void retryMailbox(id);
-  }
+    forgetMailboxImap(id);
+  });
   return true;
 }
 
-/** Removes configuration only; never touches remote mail. Grants cascade. */
-export function deleteMailbox(id: string): boolean {
-  return getDb().prepare("DELETE FROM mailboxes WHERE id = ?").run(id).changes > 0;
+/** Removes configuration only; never touches remote mail. Grants cascade. The sidecar and the Node pool forget the mailbox and its password. */
+export async function deleteMailbox(id: string): Promise<boolean> {
+  const deleted = getDb().prepare("DELETE FROM mailboxes WHERE id = ?").run(id).changes > 0;
+  if (deleted) {
+    forgetMailboxImap(id);
+    await closeMailbox(id); // never throws
+  }
+  return deleted;
 }
 
 export function setDraftsFolder(id: string, folder: string | null): boolean {

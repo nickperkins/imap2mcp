@@ -42,6 +42,8 @@ export class SidecarService implements StatusSource {
   private opening = new Map<string, Promise<void>>();
   /** Mailboxes whose last `open` was refused for bad credentials: the sidecar has no session for them but reports auth_failed. */
   private authRejected = new Set<string>();
+  /** Mailboxes whose credentials are being replaced (count of concurrent replacements): the relay refuses their dials. */
+  private replacing = new Map<string, number>();
   private readonly openParams: OpenParamsProvider;
   private readonly readyWaitMs: number;
   private readonly reopenAfterMs: number;
@@ -49,7 +51,16 @@ export class SidecarService implements StatusSource {
   constructor(opts: SidecarServiceOptions) {
     this.supervisor = new Supervisor(opts);
     this.relay = opts.tlsRelaySocket
-      ? new TlsRelay({ socketPath: opts.tlsRelaySocket, getSecret: () => this.supervisor.currentSecret() })
+      ? new TlsRelay({
+        socketPath: opts.tlsRelaySocket,
+        getSecret: () => this.supervisor.currentSecret(),
+        target: (id) => {
+          // A session opened with the old credentials must not dial the new target: the relay takes its destination from the DB row.
+          if (this.replacing.has(id)) throw new Error("mailbox credentials are being replaced");
+          const c = getMailboxCredentials(id); // user and password are not used here
+          return { host: c.host, port: c.port };
+        },
+      })
       : null;
     this.openParams = opts.openParams ?? defaultOpenParams;
     this.readyWaitMs = opts.readyWaitMs ?? 5_000;
@@ -158,10 +169,35 @@ export class SidecarService implements StatusSource {
     this.opened.delete(mailboxId);
   }
 
-  /** Forget a mailbox (deleted / credentials changed). Best effort. */
+  /**
+   * Forget a mailbox in the sidecar (deleted / credentials changed): its in-memory password, watchers and cache, and
+   * any pending retry. The next call re-opens it lazily with the stored credentials. Never throws; a sidecar that is
+   * down holds nothing to forget.
+   */
   async closeMailbox(mailboxId: string): Promise<void> {
+    // An `open` already in flight carries the old credentials: let it land so the close below removes it.
+    await this.opening.get(mailboxId)?.catch(() => {});
     this.opened.delete(mailboxId);
     this.authRejected.delete(mailboxId);
-    try { await this.call("close", { mailboxId }); } catch { /* ignore */ }
+    try { await this.call("close", { mailboxId }); }
+    catch (e) { log.warn("sidecar close failed", { mailboxId, err: e }); }
+  }
+
+  /**
+   * Replace a mailbox's credentials/target: `apply` changes the stored row. The sidecar is closed before (no watcher
+   * or retry can redial with the old password) and after (drops a session a concurrent call opened with the old row in
+   * between), and the TLS relay refuses the mailbox's dials for the whole time, so the old password cannot be sent to
+   * the new target even if a dial is still in flight.
+   */
+  async reconfigureMailbox(mailboxId: string, apply: () => void): Promise<void> {
+    this.replacing.set(mailboxId, (this.replacing.get(mailboxId) ?? 0) + 1);
+    try {
+      await this.closeMailbox(mailboxId);
+      apply();
+      await this.closeMailbox(mailboxId);
+    } finally {
+      const n = (this.replacing.get(mailboxId) ?? 1) - 1;
+      if (n > 0) this.replacing.set(mailboxId, n); else this.replacing.delete(mailboxId);
+    }
   }
 }

@@ -74,6 +74,24 @@ export async function retryMailbox(mailboxId: string): Promise<void> {
   catch (e) { log.warn("sidecar retry failed", { mailboxId, err: e }); }
 }
 
+/**
+ * The mailbox was deleted: the sidecar forgets its password, watcher and cache.
+ * Best effort and never throws (the sidecar may be disabled or down; it then holds nothing).
+ */
+export async function closeMailbox(mailboxId: string): Promise<void> {
+  if (config.sidecarDisabled || !instance) return;
+  await instance.closeMailbox(mailboxId); // never throws
+}
+
+/**
+ * Run `apply` (the change of a mailbox's stored credentials/target) with the sidecar closed around it, so nothing
+ * in the sidecar keeps or reuses the old credentials. Without a sidecar it just runs `apply`.
+ */
+export async function reconfigureMailbox(mailboxId: string, apply: () => void): Promise<void> {
+  if (config.sidecarDisabled || !instance) { apply(); return; }
+  await instance.reconfigureMailbox(mailboxId, apply);
+}
+
 export async function stopSidecar(): Promise<void> {
   poller?.stop();
   poller = null;

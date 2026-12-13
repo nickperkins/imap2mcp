@@ -140,7 +140,7 @@ describe.skipIf(!haveOpenssl)("mailbox admin API", () => {
     expect((await testMailbox(s, id)).ok, "an empty password keeps the saved one").toBe(true);
 
     // the account is the same one (the fake accepts only its own credentials): switch to another user and back
-    const other = await call("PATCH", `/api/mailboxes/${id}`, { label: "Work renamed", host: "localhost", port: s.fake.port, username: BOB });
+    const other = await call("PATCH", `/api/mailboxes/${id}`, { label: "Work renamed", host: "localhost", port: s.fake.port, username: BOB, password: s.imapPasswords[BOB] });
     expect(other.status).toBe(200);
     expect((await json<Mailbox>(other)).draftsFolder, "target changed: Drafts folder must be re-selected").toBeNull();
     const back = await call("PATCH", `/api/mailboxes/${id}`, { label: "Work", host: "localhost", port: s.fake.port, username: ALICE, password: s.imapPasswords[ALICE] });
@@ -158,6 +158,31 @@ describe.skipIf(!haveOpenssl)("mailbox admin API", () => {
     const { password: _p, ...base } = input();
     expect((await call("PATCH", "/api/mailboxes/does-not-exist", base)).status).toBe(404);
     expect((await detail(id)).mailbox.label).toBe("Work");
+  });
+
+  it("PATCH needs the password again when host, port or username change (400, row unchanged); label and host-case edits do not", async () => {
+    const row = () => s.srv.db().prepare("SELECT label, imap_host, imap_port, imap_username, imap_password_enc, drafts_folder FROM mailboxes WHERE id = ?").get(id);
+    const { password: _p, ...base } = input();
+    const before = row();
+    for (const patch of [{ host: "imap.attacker.example" }, { port: 143 }, { username: BOB }, { host: "imap.attacker.example", password: "" }] as Array<Record<string, unknown>>) {
+      const r = await call("PATCH", `/api/mailboxes/${id}`, { ...base, label: "changed", ...patch });
+      expect(r.status, JSON.stringify(patch)).toBe(400);
+      expect((await errorOf(r)).message).toBe("Enter the password again when you change the host, port or username");
+    }
+    expect(row(), "a rejected edit changes nothing").toEqual(before);
+    expect((await testMailbox(s, id)).ok, "the saved password still works against the saved host").toBe(true);
+
+    expect((await call("PATCH", `/api/mailboxes/${id}`, { ...base, label: "Work" })).status, "label only, no password").toBe(200);
+    const caseOnly = await call("PATCH", `/api/mailboxes/${id}`, { ...base, host: " LOCALHOST " });
+    expect(caseOnly.status).toBe(200);
+    expect(await json<Mailbox>(caseOnly), "a host-case change is not a change: stored spelling and Drafts folder stay").toMatchObject({ host: "localhost", draftsFolder: "Drafts" });
+
+    const moved = await call("PATCH", `/api/mailboxes/${id}`, input({ host: "imap.example.test" }));
+    expect(moved.status).toBe(200);
+    expect(await json<Mailbox>(moved)).toMatchObject({ host: "imap.example.test", draftsFolder: null });
+    expect((await call("PATCH", `/api/mailboxes/${id}`, input())).status).toBe(200); // back to the fake server
+    expect((await call("PUT", `/api/mailboxes/${id}/drafts`, { folder: "Drafts" })).status).toBe(204);
+    expect((await testMailbox(s, id)).ok).toBe(true);
   });
 
   it("a new password resets the status latches; an edit without one does not", async () => {

@@ -90,7 +90,7 @@ Backups and the `backups/` directory contain the access audit (message identifie
 - Kill one token: **Dashboard -> Active tokens -> Revoke**.
 - Cut off a client completely: **Dashboard -> Disable** (also revokes its tokens).
 - Remove a mailbox: **Mailbox -> Delete** (a confirmation dialog asks you to type the mailbox label). Grants cascade; mail on the server is untouched.
-- Rotating the IMAP password at the provider: edit the mailbox and enter the new password (leave empty to keep the old one). Changing host, port or username clears the Drafts folder selection.
+- Rotating the IMAP password at the provider: edit the mailbox and enter the new password (leave empty to keep the old one). Changing host, port or username clears the Drafts folder selection and **requires entering the password again** (the saved password is never sent to a different target; the API answers 400 otherwise). A new password, host, port or username makes the bridge forget the old credentials at once: pooled connections and the sidecar session are closed and the next request reconnects with the new ones. Deleting a mailbox does the same.
 
 Token lifetimes: access 1 hour, refresh 30 days, authorization code 10 minutes. API tokens created in the UI last 7, 30, 90 or 365 days and cannot be renewed, so plan to replace them before they expire. Changing `BASE_URL` invalidates them too.
 
