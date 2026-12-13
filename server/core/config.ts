@@ -48,6 +48,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (!sessionSecret) { if (!secretFileFailed) problems.push("SESSION_SECRET (or SESSION_SECRET_FILE) is required (no default). Generate: openssl rand -hex 32"); }
   else if (sessionSecret.length < 32) problems.push("SESSION_SECRET must be at least 32 characters");
 
+  const bootstrapToken = env.ADMIN_BOOTSTRAP_TOKEN?.trim() || undefined;
+  if (bootstrapToken && bootstrapToken.length < 32) problems.push("ADMIN_BOOTSTRAP_TOKEN must be at least 32 characters (or unset it for a random one)");
+
   const mode = (env.REGISTRATION_MODE || "dynamic").trim();
   if (mode !== "dynamic" && mode !== "admin") problems.push("REGISTRATION_MODE must be 'dynamic' or 'admin'");
 
@@ -64,7 +67,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     corsOrigin: env.CORS_ORIGIN || undefined,
     registrationMode: mode as "dynamic" | "admin",
     allowPrivateHosts: (env.ALLOW_PRIVATE_HOSTS || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean),
-    adminBootstrapToken: env.ADMIN_BOOTSTRAP_TOKEN?.trim() || undefined,
+    adminBootstrapToken: bootstrapToken,
     sidecarBin: resolve(env.SIDECAR_BIN?.trim() || "sidecar/bin/sidecar"),
     sidecarDisabled: ["1", "true", "yes"].includes((env.SIDECAR_DISABLED || "").trim().toLowerCase()),
   };

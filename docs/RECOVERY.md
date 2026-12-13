@@ -75,7 +75,9 @@ docker compose run --rm --no-deps --entrypoint node imap-bridge -e \
 docker compose up -d && docker compose logs imap-bridge | grep -A1 "bootstrap token" | tail -2   # the newest token is the last one in the log
 ```
 
-Then open `/setup` with the new token. Mailboxes, clients and grants are untouched.
+Then open `/setup` with the new token. Mailboxes, clients and grants are untouched. Every admin session cookie issued before the reset stops working, because sessions are bound to the old password hash. To sign out every browser without resetting the password, log out once (it ends all copies of the admin session, also after a restart) or rotate `SESSION_SECRET`.
+
+The bootstrap token (`ADMIN_BOOTSTRAP_TOKEN`, if you set one yourself) must be at least 32 characters; a shorter value stops the service from starting.
 
 ## Everything lost (host gone)
 
