@@ -6,6 +6,7 @@ import { dirname } from "node:path";
 import { SidecarClient } from "./client.js";
 import { SidecarUnavailableError } from "./errors.js";
 import { log } from "../log.js";
+import { clearSidecarFingerprintKey, deriveFingerprintKey, setSidecarFingerprintKey } from "../credFingerprint.js";
 const sidecarLog = log.child({ component: "sidecar" });
 
 export interface SupervisorOptions {
@@ -40,6 +41,7 @@ export class Supervisor extends EventEmitter {
   generation = 0;
   restarts = 0;
   private secret = "";
+  private fpKey: Buffer | null = null;
   private child: ChildProcess | null = null;
   private stopping = false;
   private failures = 0; // consecutive crash count for backoff
@@ -61,6 +63,9 @@ export class Supervisor extends EventEmitter {
 
   /** The RPC secret of the current sidecar process ("" before the first spawn). Used to authenticate the TLS relay. */
   currentSecret(): string { return this.secret; }
+
+  /** Key for credential fingerprints in logs, derived from the current sidecar's RPC secret (null before the first spawn). */
+  fingerprintKey(): Buffer | null { return this.fpKey; }
 
   private log(m: string): void { (this.o.log ?? ((s) => sidecarLog.info(s)))(m); }
 
@@ -120,6 +125,8 @@ export class Supervisor extends EventEmitter {
     child.once("exit", (code, signal) => { if (!exited) { exited = true; this.onExit(child, code, signal); } });
 
     // Secret handshake: one line on stdin, never argv/env. Stdin stays open (EOF = parent death for the child).
+    this.fpKey = deriveFingerprintKey(secret);
+    setSidecarFingerprintKey(this.fpKey);
     child.stdin?.write(secret + "\n");
     this.client.setSecret(secret);
 
@@ -221,6 +228,7 @@ export class Supervisor extends EventEmitter {
   /** Graceful shutdown: SIGTERM, then SIGKILL after the grace period. Idempotent. */
   async stop(): Promise<void> {
     this.stopping = true;
+    if (this.fpKey) clearSidecarFingerprintKey(this.fpKey);
     this.stopHealth();
     if (this.retryTimer) { clearTimeout(this.retryTimer); this.retryTimer = null; }
     const waiters = this.readyWaiters; this.readyWaiters = [];
