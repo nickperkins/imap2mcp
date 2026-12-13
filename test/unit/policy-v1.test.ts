@@ -27,7 +27,48 @@ describe("glob matching", () => {
     expect(folderMatches("INBOX/*", "INBOX/Sub/Deep")).toBe(true);
     expect(folderMatches("INBOX/*", "INBOX")).toBe(false);
     expect(folderMatches("INBOX/*", "INBOXX/a")).toBe(false);
-    expect(folderMatches("INBOX", "inbox")).toBe(false); // case-sensitive
+    expect(folderMatches("Work", "work")).toBe(false); // case-sensitive, except INBOX
+  });
+  it("INBOX is case-insensitive, including as the leading segment", () => {
+    expect(folderMatches("INBOX", "inbox")).toBe(true);
+    expect(folderMatches("inbox", "INBOX")).toBe(true);
+    expect(folderMatches("INBOX/*", "inbox/Sub")).toBe(true);
+    expect(folderMatches("inbox/*", "INBOX/Sub")).toBe(true);
+    expect(folderMatches("INBOX/Sub", "inbox/Sub")).toBe(true);
+    expect(folderMatches("INBOX/Sub", "INBOX/sub")).toBe(false); // only the first segment folds
+    expect(folderMatches("INBOX", "inboxx")).toBe(false);
+    expect(folderMatches("INBOX/*", "inboxx/a")).toBe(false);
+  });
+  it("'/' stands for the server's delimiter; matching literally still works", () => {
+    expect(folderMatches("Finance/*", "Finance.Taxes", ".")).toBe(true);
+    expect(folderMatches("Finance/*", "Finance.Taxes.2024", ".")).toBe(true);
+    expect(folderMatches("Finance/*", "Finance", ".")).toBe(false);
+    expect(folderMatches("Finance/*", "FinanceX", ".")).toBe(false);
+    expect(folderMatches("Finance/*", "FinanceX.a", ".")).toBe(false);
+    expect(folderMatches("Finance/Taxes", "Finance.Taxes", ".")).toBe(true);
+    expect(folderMatches("Finance/Taxes", "Finance.Taxes.2024", ".")).toBe(false);
+    expect(folderMatches("A/B/*", "A.B.C", ".")).toBe(true);
+    expect(folderMatches("A/B/*", "A.C", ".")).toBe(false);
+    expect(folderMatches("Finance.Taxes", "Finance.Taxes", ".")).toBe(true); // selector already in server form
+    expect(folderMatches("Finance/*", "Finance/Taxes", "/")).toBe(true);
+    expect(folderMatches("Finance/*", "Finance", "/")).toBe(false);
+    expect(folderMatches("Finance/*", "Finance/Taxes")).toBe(true); // delimiter omitted: '/'
+  });
+  it("INBOX folds with a custom delimiter too", () => {
+    expect(folderMatches("INBOX/*", "INBOX.Sub", ".")).toBe(true);
+    expect(folderMatches("INBOX/*", "inbox.Sub", ".")).toBe(true);
+    expect(folderMatches("inbox/*", "INBOX.Sub.Deep", ".")).toBe(true);
+    expect(folderMatches("INBOX/Sub", "inbox.Sub", ".")).toBe(true);
+    expect(folderMatches("inbox.Sub", "INBOX.Sub", ".")).toBe(true);
+    expect(folderMatches("INBOX/*", "INBOX", ".")).toBe(false);
+    expect(folderMatches("INBOX", "INBOX.Sub", ".")).toBe(false);
+  });
+  it("a folder without a delimiter only matches '*' and exact selectors", () => {
+    expect(folderMatches("*", "Flat", null)).toBe(true);
+    expect(folderMatches("Flat", "Flat", null)).toBe(true);
+    expect(folderMatches("inbox", "INBOX", null)).toBe(true);
+    expect(folderMatches("Flat/*", "Flat/x", null)).toBe(false);
+    expect(folderMatches("Flat/*", "Flat", null)).toBe(false);
   });
   it("invalid selectors never match", () => {
     for (const bad of ["", "IN*BOX", "*/Sub", "**", "a/*/b", "/*", "INBOX*", "a\nb", "*.*"]) {
@@ -55,6 +96,22 @@ describe("policy v1 evaluation", () => {
     expect(ok("Private/Other", "read_body")).toBe(false);
     rule("INBOX", "read_body", "deny");
     expect(ok("INBOX", "read_body")).toBe(false);
+  });
+  it("deny rules written with '/' hold on a '.'-delimited server; the delimiter is applied per folder", () => {
+    rule("*", "read_body", "allow");
+    rule("Finance/*", "read_body", "deny");
+    rule("INBOX", "read_body", "deny");
+    const dot = (f: string) => isOpAllowed(ctx(), "m1", f, "read_body", db, ".");
+    expect(dot("Finance.Taxes")).toBe(false);
+    expect(dot("Finance.Taxes.2024")).toBe(false);
+    expect(dot("Finance")).toBe(true);
+    expect(dot("FinanceX")).toBe(true);
+    expect(dot("inbox")).toBe(false);
+    expect(dot("Inbox")).toBe(false);
+    expect(() => assertOp(ctx(), "m1", "Finance.Taxes", "read_body", db, ".")).toThrow(PolicyError);
+    expect(isOpAllowed(ctx(), "m1", "Finance/Taxes", "read_body", db)).toBe(false); // '/' server, delimiter omitted
+    const folders = ["INBOX", "Finance", "Finance.Taxes", "Finance/Taxes", "Work"];
+    expect(filterAllowedFolders(ctx(), "m1", ["read_body"], folders, db, (f) => (f.includes("/") ? "/" : "."))).toEqual(["Finance", "Work"]);
   });
   it("operations are independent", () => {
     rule("INBOX", "search", "allow");

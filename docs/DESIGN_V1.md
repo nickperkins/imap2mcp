@@ -24,7 +24,7 @@ Operations: `search`, `read_headers`, `read_body`, `draft`, `move`, `flag`. Capa
 Rule table (new drizzle migration `0001`, replaces `grants`):
 ```
 policy_rules(id TEXT PK, client_id FK cascade, mailbox_id FK cascade,
-  folder TEXT NOT NULL,            -- exact IMAP path, or glob: '*' (all), 'INBOX/*' (prefix incl. sub-folders). case-sensitive. no other wildcards.
+  folder TEXT NOT NULL,            -- exact IMAP path, or glob: '*' (all), 'INBOX/*' (sub-folders only, not INBOX itself). case-sensitive except a leading INBOX. '/' stands for the server's hierarchy delimiter. no other wildcards.
   operation TEXT NOT NULL CHECK in the 6 ops,
   effect TEXT NOT NULL CHECK in ('allow','deny'), created_at)
 UNIQUE(client_id, mailbox_id, folder, operation)

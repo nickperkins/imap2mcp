@@ -22,10 +22,10 @@ function loadRules(db: Database.Database, clientId: string, mailboxId: string): 
     .all(clientId, mailboxId) as Rule[];
 }
 
-function decide(rules: Rule[], folder: string, op: Operation): boolean {
+function decide(rules: Rule[], folder: string, op: Operation, delimiter: string | null | undefined): boolean {
   let allow = false;
   for (const r of rules) {
-    if (r.operation !== op || !folderMatches(r.folder, folder)) continue;
+    if (r.operation !== op || !folderMatches(r.folder, folder, delimiter)) continue;
     if (r.effect === "deny") return false;
     if (r.effect === "allow") allow = true;
   }
@@ -36,29 +36,39 @@ function inCeiling(ctx: TokenContext, op: Operation): boolean {
   return ctx.scopes.includes(OP_CAPABILITY[op]);
 }
 
+/**
+ * `folder` must be an exact path from the server's folder list and `delimiter` that folder's LIST hierarchy delimiter
+ * (null: flat; omitted: '/'), so selectors written with '/' also cover servers that use another delimiter.
+ */
 export function isOpAllowed(
   ctx: TokenContext, mailboxId: string, folder: string, op: Operation, db: Database.Database = getDb(),
+  delimiter?: string | null,
 ): boolean {
   if (!validCtx(ctx) || !isOperation(op) || !inCeiling(ctx, op)) return false;
   if (typeof mailboxId !== "string" || mailboxId === "" || typeof folder !== "string" || folder === "") return false;
-  return decide(loadRules(db, ctx.clientId, mailboxId), folder, op);
+  return decide(loadRules(db, ctx.clientId, mailboxId), folder, op, delimiter);
 }
 
 export function assertOp(
   ctx: TokenContext, mailboxId: string, folder: string, op: Operation, db: Database.Database = getDb(),
+  delimiter?: string | null,
 ): void {
-  if (!isOpAllowed(ctx, mailboxId, folder, op, db)) throw new PolicyError();
+  if (!isOpAllowed(ctx, mailboxId, folder, op, db, delimiter)) throw new PolicyError();
 }
 
-/** Folders (from `folders`) where ANY of `ops` is allowed. Order preserved; a single DB read. */
+/**
+ * Folders (from `folders`) where ANY of `ops` is allowed. Order preserved; a single DB read.
+ * `delimiterOf` gives each folder's LIST hierarchy delimiter (omitted: '/' for all).
+ */
 export function filterAllowedFolders(
   ctx: TokenContext, mailboxId: string, ops: Operation[], folders: string[], db: Database.Database = getDb(),
+  delimiterOf?: (folder: string) => string | null | undefined,
 ): string[] {
   if (!validCtx(ctx) || typeof mailboxId !== "string" || mailboxId === "" || !Array.isArray(folders)) return [];
   const usable = (Array.isArray(ops) ? ops : []).filter((o) => isOperation(o) && inCeiling(ctx, o));
   if (usable.length === 0) return [];
   const rules = loadRules(db, ctx.clientId, mailboxId);
-  return folders.filter((f) => typeof f === "string" && f !== "" && usable.some((o) => decide(rules, f, o)));
+  return folders.filter((f) => typeof f === "string" && f !== "" && usable.some((o) => decide(rules, f, o, delimiterOf?.(f))));
 }
 
 /** Mailboxes where the client has at least one valid allow rule for an operation within the token's scopes. */
