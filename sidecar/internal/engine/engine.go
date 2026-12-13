@@ -201,6 +201,26 @@ func (mb *mailbox) folder(name string, create bool) *folderCache {
 	return f
 }
 
+// dropUnsynced removes the entry of a folder whose sync failed before it ever
+// completed. Entries are created on first use, so without this every name a
+// caller invents (a folder that does not exist) would stay in the map forever:
+// idle eviction only considers synced folders. The caller holds f.syncMu, so no
+// sync of f is running; a caller already queued on f.syncMu still finishes on
+// the detached entry and the next call creates a fresh one.
+func (mb *mailbox) dropUnsynced(name string, f *folderCache) {
+	mb.mu.Lock()
+	defer mb.mu.Unlock()
+	if mb.folders[name] != f {
+		return
+	}
+	f.mu.RLock()
+	synced := f.synced
+	f.mu.RUnlock()
+	if !synced {
+		delete(mb.folders, name)
+	}
+}
+
 // Open registers (or replaces the credentials of) a mailbox and verifies that
 // it can log in. Credentials are kept in memory only. Opening with credentials
 // the server already rejected does not contact the server again; it fails
@@ -391,7 +411,11 @@ func (e *Engine) Sync(ctx context.Context, id, folder, mode string) (SyncResult,
 		return SyncResult{}, upstream(imapx.Creds{}, err)
 	}
 	defer f.syncMu.Unlock()
-	return e.syncLocked(ctx, mb, f, folder, mode == "full")
+	res, err := e.syncLocked(ctx, mb, f, folder, mode == "full")
+	if err != nil {
+		mb.dropUnsynced(folder, f)
+	}
+	return res, err
 }
 
 // ensureFresh makes sure the folder cache is usable and not older than
@@ -418,6 +442,7 @@ func (e *Engine) ensureFresh(ctx context.Context, mb *mailbox, folder string) (*
 		return f, nil
 	}
 	if _, err := e.syncLocked(ctx, mb, f, folder, false); err != nil {
+		mb.dropUnsynced(folder, f)
 		return nil, err
 	}
 	return f, nil

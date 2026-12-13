@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
@@ -599,10 +600,39 @@ func uidSetOf(uids []uint32) imap.UIDSet {
 	return s
 }
 
-func numsOf(s imap.NumSet) []uint32 {
+// ErrBadUIDSet marks a SEARCH reply whose UID set is open-ended or larger than
+// the folder can hold. A server can send "1:4294967295" in a few bytes; the
+// set is rejected before it is expanded.
+var ErrBadUIDSet = errors.New("search reply: UID set too large or open-ended")
+
+// maxSearchUIDs is the hard cap for one SEARCH result: far above any real
+// folder, small enough that expanding it stays in the tens of megabytes.
+const maxSearchUIDs = 2_000_000
+
+// searchSlack tolerates messages that arrive between SELECT and SEARCH.
+const searchSlack = 1024
+
+// numsOf expands a SEARCH result. The result may not hold more UIDs than the
+// folder had messages when it was examined (plus searchSlack), nor more than
+// maxSearchUIDs.
+func numsOf(s imap.NumSet, messages uint32) ([]uint32, error) {
 	us, ok := s.(imap.UIDSet)
 	if !ok {
-		return nil
+		return nil, nil
+	}
+	limit := uint64(messages) + searchSlack
+	if limit > maxSearchUIDs {
+		limit = maxSearchUIDs
+	}
+	var total uint64
+	for _, r := range us {
+		if r.Start == 0 || r.Stop == 0 || r.Stop < r.Start {
+			return nil, ErrBadUIDSet // "*", "n:*" or an unsorted range
+		}
+		total += uint64(r.Stop) - uint64(r.Start) + 1
+		if total > limit {
+			return nil, ErrBadUIDSet
+		}
 	}
 	nums, _ := us.Nums()
 	out := make([]uint32, len(nums))
@@ -610,7 +640,7 @@ func numsOf(s imap.NumSet) []uint32 {
 		out[i] = uint32(n)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
-	return out
+	return out, nil
 }
 
 // searchOptions returns the RETURN (ALL) options only when the server can
@@ -638,8 +668,8 @@ func (a *Account) SearchAll(ctx context.Context, folder string) (Selected, []uin
 		if err != nil {
 			return err
 		}
-		uids = numsOf(d.All)
-		return nil
+		uids, err = numsOf(d.All, sel.Messages)
+		return err
 	})
 	if err != nil {
 		return Selected{}, nil, err
@@ -660,8 +690,8 @@ func (a *Account) SearchText(ctx context.Context, folder, text string) (Selected
 		if err != nil {
 			return err
 		}
-		uids = numsOf(d.All)
-		return nil
+		uids, err = numsOf(d.All, sel.Messages)
+		return err
 	})
 	if err != nil {
 		return Selected{}, nil, err
@@ -709,6 +739,32 @@ func (a *Account) FetchHeaders(ctx context.Context, folder string, uids []uint32
 	return sel, out, nil
 }
 
+// Per-field caps for cached envelope data. The sender of a message controls
+// these strings and every header is kept in memory and sent to the Node side,
+// so each one is cut to a length no real message needs: 1 KiB of subject, 128
+// bytes of display name, 256 bytes of address (RFC 5321 allows 254) and
+// message-id, and 50 addresses per list. Cuts fall on a rune boundary.
+const (
+	maxSubjectBytes   = 1024
+	maxAddrNameBytes  = 128
+	maxAddrBytes      = 256
+	maxMessageIDBytes = 256
+	maxAddrsPerList   = 50
+)
+
+// capString cuts s to at most max bytes on a rune boundary. The cut copy
+// does not keep the (possibly huge) original string alive.
+func capString(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	n := max
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return strings.Clone(s[:n])
+}
+
 func headerOf(m *imapclient.FetchMessageBuffer) Header {
 	h := Header{
 		UID:          uint32(m.UID),
@@ -717,12 +773,13 @@ func headerOf(m *imapclient.FetchMessageBuffer) Header {
 		Size:         uint32(m.RFC822Size),
 	}
 	if e := m.Envelope; e != nil {
-		h.Subject = e.Subject
+		h.Subject = capString(e.Subject, maxSubjectBytes)
 		h.Date = e.Date
 		h.MessageID = e.MessageID
 		if h.MessageID != "" && !strings.HasPrefix(h.MessageID, "<") {
 			h.MessageID = "<" + h.MessageID + ">" // go-imap strips the angle brackets
 		}
+		h.MessageID = capString(h.MessageID, maxMessageIDBytes)
 		h.From = addrs(e.From)
 		h.To = addrs(e.To)
 		h.Cc = addrs(e.Cc)
@@ -734,13 +791,16 @@ func addrs(in []imap.Address) []Addr {
 	if len(in) == 0 {
 		return nil
 	}
-	out := make([]Addr, 0, len(in))
+	out := make([]Addr, 0, min(len(in), maxAddrsPerList))
 	for _, a := range in {
+		if len(out) == maxAddrsPerList {
+			break
+		}
 		ad := a.Addr()
 		if ad == "" && a.Name == "" {
 			continue
 		}
-		out = append(out, Addr{Name: a.Name, Address: ad})
+		out = append(out, Addr{Name: capString(a.Name, maxAddrNameBytes), Address: capString(ad, maxAddrBytes)})
 	}
 	return out
 }

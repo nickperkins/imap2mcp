@@ -1,5 +1,26 @@
 import net from "node:net";
-import { SidecarRpcError, SidecarTimeoutError, SidecarUnavailableError, RPC_AUTH } from "./errors.js";
+import {
+  SidecarRpcError, SidecarTimeoutError, SidecarUnavailableError, RPC_AUTH, RPC_RESPONSE_TOO_LARGE,
+} from "./errors.js";
+
+const NEWLINE = 0x0a;
+/** The sidecar writes `{"jsonrpc":"2.0","id":N,` first, so the id sits in the first bytes of every response line. */
+const ID_PREFIX = /^\{"jsonrpc":"2\.0","id":(\d+)[,}]/;
+const ID_PREFIX_BYTES = 96;
+
+/** Request id of a response line from its first bytes (`parts` then `tail`), without joining or decoding the line. */
+function responseId(parts: Buffer[], tail: Buffer): number | undefined {
+  const head: Buffer[] = [];
+  let n = 0;
+  for (const p of [...parts, tail]) {
+    const piece = p.subarray(0, ID_PREFIX_BYTES - n);
+    head.push(piece);
+    n += piece.length;
+    if (n >= ID_PREFIX_BYTES) break;
+  }
+  const m = ID_PREFIX.exec(Buffer.concat(head).toString("latin1"));
+  return m ? Number(m[1]) : undefined;
+}
 
 export interface SidecarClientOptions {
   socketPath: string;
@@ -87,16 +108,49 @@ export class SidecarClient {
     return p;
   }
 
+  /**
+   * Splits the byte stream into lines in linear time: each chunk is scanned once for the newline, the unfinished
+   * tail is kept as Buffers and a line is joined and decoded only when it completes (so a multi-byte character
+   * split across chunks is never decoded half-way).
+   */
   private attach(s: net.Socket): void {
-    let buf = "";
-    s.setEncoding("utf8");
-    s.on("data", (chunk: string) => {
-      buf += chunk;
-      if (buf.length > this.maxLine) { this.drop(s, new SidecarUnavailableError("Sidecar response too large")); return; }
-      let i: number;
-      while ((i = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, i).trim();
-        buf = buf.slice(i + 1);
+    let parts: Buffer[] = [];
+    let size = 0;
+    let skipping = false; // discarding the rest of an oversized line
+    s.on("data", (chunk: Buffer) => {
+      let start = 0;
+      while (start < chunk.length) {
+        const nl = chunk.indexOf(NEWLINE, start);
+        const end = nl < 0 ? chunk.length : nl;
+        if (skipping) {
+          if (nl < 0) return;
+          skipping = false;
+          start = nl + 1;
+          continue;
+        }
+        if (size + (end - start) > this.maxLine) {
+          // Last resort; the sidecar keeps its own responses below this limit. If the request id can be read from the
+          // head of the line only that request fails and the rest of the line is skipped. Otherwise the stream cannot
+          // be trusted any more: drop the connection and fail every pending call.
+          const id = responseId(parts, chunk.subarray(start, end));
+          if (id === undefined) { this.drop(s, new SidecarUnavailableError("Sidecar response too large")); return; }
+          this.failOne(id, new SidecarRpcError(RPC_RESPONSE_TOO_LARGE, "Sidecar response too large"));
+          parts = [];
+          size = 0;
+          if (nl < 0) { skipping = true; return; }
+          start = nl + 1;
+          continue;
+        }
+        if (nl < 0) {
+          parts.push(chunk.subarray(start));
+          size += end - start;
+          return;
+        }
+        const last = chunk.subarray(start, nl);
+        const line = (parts.length ? Buffer.concat([...parts, last]) : last).toString("utf8").trim();
+        parts = [];
+        size = 0;
+        start = nl + 1;
         if (line) this.onLine(line);
       }
     });
@@ -111,6 +165,14 @@ export class SidecarClient {
     s.on("error", () => {});
     s.destroy();
     this.failAll(reason);
+  }
+
+  private failOne(id: number, e: Error): void {
+    const p = this.pending.get(id);
+    if (!p) return;
+    this.pending.delete(id);
+    clearTimeout(p.timer);
+    p.reject(e);
   }
 
   private onLine(line: string): void {

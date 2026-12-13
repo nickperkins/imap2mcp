@@ -4,6 +4,7 @@ package rpc
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -30,6 +31,15 @@ const (
 	CodeParse      = -32700
 	CodeInvalidReq = -32600
 	CodeNoMethod   = -32601
+	// CodeResponseTooLarge answers one request whose result would not fit the
+	// response budget (docs/DESIGN_V1.md). The connection stays usable.
+	CodeResponseTooLarge = -32040
+
+	// defaultMaxResponse is the largest response line the server writes. It
+	// stays well below the Node client's 64 MiB line cap (which drops the
+	// whole connection and fails every pending call), so an oversized result
+	// costs only its own request.
+	defaultMaxResponse = 32 << 20
 )
 
 // Config configures the server.
@@ -37,6 +47,7 @@ type Config struct {
 	Socket         string
 	Secret         string        // read from stdin by main; never logged
 	RequestTimeout time.Duration // per request, default 30 s
+	MaxResponse    int           // largest response line in bytes, default 32 MiB
 	Logf           func(format string, args ...any)
 }
 
@@ -60,6 +71,9 @@ func New(cfg Config, eng *engine.Engine) (*Server, error) {
 	}
 	if cfg.RequestTimeout <= 0 {
 		cfg.RequestTimeout = 30 * time.Second
+	}
+	if cfg.MaxResponse <= 0 {
+		cfg.MaxResponse = defaultMaxResponse
 	}
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
@@ -158,16 +172,16 @@ func (s *Server) handleConn(c net.Conn) {
 		s.mu.Unlock()
 	}()
 	var wmu sync.Mutex
-	enc := json.NewEncoder(c)
 	write := func(r response) {
 		r.JSONRPC = "2.0"
 		if len(r.ID) == 0 {
 			r.ID = json.RawMessage("null")
 		}
+		line := s.encode(r)
 		wmu.Lock()
 		defer wmu.Unlock()
 		_ = c.SetWriteDeadline(time.Now().Add(30 * time.Second))
-		_ = enc.Encode(r)
+		_, _ = c.Write(line)
 	}
 	sc := bufio.NewScanner(c)
 	sc.Buffer(make([]byte, 64*1024), maxLine)
@@ -203,6 +217,25 @@ func (s *Server) handleConn(c net.Conn) {
 			write(s.dispatch(req))
 		}()
 	}
+}
+
+// encode renders one response as a line. HTML escaping is off: the line is
+// not HTML, and escaping would grow every <, > and & sixfold. A result larger
+// than the response budget (or one that cannot be encoded) is replaced by an
+// error for this request alone, so one huge reply never breaks the shared
+// connection.
+func (s *Server) encode(r response) []byte {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(r); err == nil && buf.Len() <= s.cfg.MaxResponse {
+		return buf.Bytes()
+	}
+	r.Result = nil
+	r.Error = &rpcError{CodeResponseTooLarge, "response too large"}
+	buf.Reset()
+	enc.Encode(r) // cannot fail: only an int and a constant string
+	return buf.Bytes()
 }
 
 func (s *Server) dispatch(req request) (resp response) {
