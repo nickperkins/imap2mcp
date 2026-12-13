@@ -4,6 +4,7 @@ export const RPC_UNKNOWN_MAILBOX = -32002;
 export const RPC_STALE_REFERENCE = -32010;
 export const RPC_UPSTREAM = -32020;
 export const RPC_TIMEOUT = -32030;
+export const RPC_RESPONSE_TOO_LARGE = -32040;
 
 /** The sidecar answered with a JSON-RPC error. `message` is already redacted by the sidecar; never add secrets. */
 export class SidecarRpcError extends Error {

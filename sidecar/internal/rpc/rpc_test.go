@@ -30,6 +30,12 @@ type harness struct {
 
 func newHarness(t *testing.T, timeout time.Duration) *harness {
 	t.Helper()
+	return newHarnessMax(t, timeout, 0)
+}
+
+// newHarnessMax is newHarness with a response budget (0 = the server default).
+func newHarnessMax(t *testing.T, timeout time.Duration, maxResponse int) *harness {
+	t.Helper()
 	srv := testimap.New(t)
 	dir, err := os.MkdirTemp("", "sc") // short path: unix socket limit
 	if err != nil {
@@ -50,7 +56,7 @@ func newHarness(t *testing.T, timeout time.Duration) *harness {
 		},
 		AutoSyncEvery: time.Hour, ReconcileEvery: time.Hour, Logf: logf, AuthStrikes: 1,
 	})
-	s, err := rpc.New(rpc.Config{Socket: sock, Secret: secret, RequestTimeout: timeout, Logf: logf}, eng)
+	s, err := rpc.New(rpc.Config{Socket: sock, Secret: secret, RequestTimeout: timeout, MaxResponse: maxResponse, Logf: logf}, eng)
 	if err != nil {
 		t.Fatal(err)
 	}

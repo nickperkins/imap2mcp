@@ -74,8 +74,12 @@ func isTimeout(err error) bool {
 }
 
 // isProtocol recognises parse failures of the IMAP client library (malformed or
-// unexpected server data). The connection is already closed when they occur.
+// unexpected server data) and absurd replies the client rejects itself. The
+// connection is already closed when they occur.
 func isProtocol(err error) bool {
+	if errors.Is(err, imapx.ErrBadUIDSet) {
+		return true
+	}
 	m := err.Error()
 	for _, p := range []string{"in response", "in continue-req", "imapwire:", "unmatched continuation", "unknown tag", "panic reading response", "got error before greeting"} {
 		if strings.Contains(m, p) {

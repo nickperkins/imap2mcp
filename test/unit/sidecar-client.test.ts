@@ -99,6 +99,92 @@ describe("SidecarClient framing", () => {
   });
 });
 
+describe("SidecarClient line splitting", () => {
+  const line = (id: number, result: unknown) => Buffer.from(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
+
+  it("parses a large response delivered in many small chunks", async () => {
+    const big = "<&>é".repeat(50_000);
+    onLine = async (c, req) => {
+      const bytes = line(req.id, big);
+      for (let o = 0; o < bytes.length; o += 1000) {
+        c.write(bytes.subarray(o, o + 1000));
+        if ((o / 1000) % 50 === 0) await new Promise((r) => setImmediate(r));
+      }
+    };
+    const cl = new SidecarClient({ socketPath: sockPath, secret: "x" });
+    await expect(cl.call("big")).resolves.toBe(big);
+    cl.close();
+  });
+
+  it("does not decode a multi-byte character split across chunks", async () => {
+    onLine = async (c, req) => {
+      const bytes = line(req.id, "naïve €uro 🙂");
+      for (let o = 0; o < bytes.length; o++) { c.write(bytes.subarray(o, o + 1)); await new Promise((r) => setImmediate(r)); }
+    };
+    const cl = new SidecarClient({ socketPath: sockPath, secret: "x" });
+    await expect(cl.call("accents")).resolves.toBe("naïve €uro 🙂");
+    cl.close();
+  });
+
+  it("parses several lines in one chunk and a line split across chunk boundaries", async () => {
+    const reqs: any[] = [];
+    onLine = async (c, req) => {
+      reqs.push(req);
+      if (reqs.length < 3) return;
+      const [a, b, d] = reqs;
+      // end of a's line is attached to b and d: [a-head][a-tail b d-head][d-tail]
+      const al = line(a.id, "A"), bl = line(b.id, "B"), dl = line(d.id, "D");
+      c.write(al.subarray(0, 10));
+      await new Promise((r) => setTimeout(r, 10));
+      c.write(Buffer.concat([al.subarray(10), bl, dl.subarray(0, 5)]));
+      await new Promise((r) => setTimeout(r, 10));
+      c.write(dl.subarray(5));
+    };
+    const cl = new SidecarClient({ socketPath: sockPath, secret: "x" });
+    await expect(Promise.all([1, 2, 3].map((n) => cl.call("echo", { n })))).resolves.toEqual(["A", "B", "D"]);
+    cl.close();
+  });
+
+  it("fails only the oversized request when its id can be read, and keeps the connection", async () => {
+    const reqs: any[] = [];
+    onLine = (c, req) => {
+      reqs.push(req);
+      if (reqs.length < 2) return;
+      const [huge, small] = reqs;
+      c.write(line(huge.id, "x".repeat(10_000)).subarray(0, 4000)); // oversized line starts...
+      setTimeout(() => {
+        c.write(Buffer.from("x".repeat(7000) + "\n")); // ...and ends
+        reply(c, small.id, "fine");
+      }, 20);
+    };
+    const cl = new SidecarClient({ socketPath: sockPath, secret: "x", maxLineBytes: 2048 });
+    const [a, b] = await Promise.allSettled([cl.call("huge"), cl.call("small")]);
+    expect(a.status).toBe("rejected");
+    expect((a as PromiseRejectedResult).reason).toMatchObject({ name: "SidecarRpcError", code: -32040 });
+    expect(b).toMatchObject({ status: "fulfilled", value: "fine" });
+    expect(conns).toHaveLength(1);
+    onLine = (c, req) => reply(c, req.id, "again");
+    await expect(cl.call("next")).resolves.toBe("again");
+    expect(conns).toHaveLength(1);
+    cl.close();
+  });
+
+  it("drops the connection and fails all pending calls when an oversized line has no readable id", async () => {
+    const reqs: any[] = [];
+    onLine = (c, req) => {
+      reqs.push(req);
+      if (reqs.length === 2) c.write("y".repeat(5000));
+    };
+    const cl = new SidecarClient({ socketPath: sockPath, secret: "x", maxLineBytes: 2048 });
+    const results = await Promise.allSettled([cl.call("a"), cl.call("b")]);
+    for (const r of results) {
+      expect(r.status).toBe("rejected");
+      expect((r as PromiseRejectedResult).reason).toBeInstanceOf(SidecarUnavailableError);
+    }
+    cl.close();
+  });
+});
+
 describe("SidecarClient authentication failure", () => {
   it("surfaces -32001, drops the connection, and does not leak the secret in the error", async () => {
     onLine = (c, req) => {
