@@ -100,7 +100,8 @@ Node 26 (LTS) or newer. `ENCRYPTION_KEY` (64 hex characters) is accepted as an a
 | `SIDECAR_BIN` | no | Path of the sidecar binary. Default `sidecar/bin/sidecar`. |
 | `SIDECAR_DISABLED` | no | `1` uses the v0 direct IMAP read path. Debugging only; bypasses the sidecar and its cache. |
 | `SYNC_RECONCILE_SECS` | no | Interval of the sidecar's UID/flag reconciliation. Default 30. |
-| `SIDECAR_EXTRA_CA_FILE` | no | Extra CA bundle the sidecar trusts for IMAP TLS (self-hosted mail servers, tests). |
+| `IMAP_TLS_RELAY` | no | Default on: Node terminates IMAP TLS for the sidecar, so Node's trust store applies (`NODE_EXTRA_CA_CERTS` for a private CA). `0`/`false`/`off`/`no` lets the sidecar do TLS itself with Go's stack. |
+| `SIDECAR_EXTRA_CA_FILE` | no | Extra CA bundle the sidecar trusts for IMAP TLS (self-hosted mail servers, tests). Only used when `IMAP_TLS_RELAY` is off; with the relay (the default) set `NODE_EXTRA_CA_CERTS` instead. |
 
 ## Tests
 

@@ -38,14 +38,15 @@ Step-by-step installation: `docs/INSTALL.md`. Upgrades and rollback: `docs/UPGRA
 | `AUDIT_RETENTION_DAYS` | no | `90` | Audit rows older than this are pruned at startup and every 24 h; `0` keeps them forever. |
 | `SIDECAR_BIN` | no | `sidecar/bin/sidecar` | Sidecar binary path. |
 | `SIDECAR_DISABLED` | no | off | `1`/`true`: v0 direct IMAP read path; debugging only. `/readyz` then reports `sidecar: disabled`. |
-| `SIDECAR_EXTRA_CA_FILE` | no | none | Extra CA bundle for IMAP TLS in the sidecar. Pair with `NODE_EXTRA_CA_CERTS` for the Node path. Must be a valid PEM or the sidecar exits at start. |
+| `IMAP_TLS_RELAY` | no | on | Node terminates IMAP TLS for the sidecar over `DATA_DIR/tls-relay.sock`, so every IMAP connection uses Node's trust store. `0`/`false`/`off`/`no`: the sidecar dials and validates TLS itself (Go stack, system roots + `SIDECAR_EXTRA_CA_FILE`). |
+| `SIDECAR_EXTRA_CA_FILE` | no | none | Extra CA bundle for IMAP TLS in the sidecar. Only consulted when `IMAP_TLS_RELAY` is off; still checked at start, so it must be a valid PEM or the sidecar exits. Pair with `NODE_EXTRA_CA_CERTS`. |
 | `SYNC_RECONCILE_SECS` | no | `30` | Interval of the sidecar's UID/flag reconciliation. |
 | `IDLE_RENEW_SECS` | no | `1500` | IMAP IDLE is renewed this often (providers drop IDLE at about 29-30 min). |
 | `IDLE_POLL_SECS` | no | `60` | Polling interval for servers without IDLE. |
 | `SIDECAR_FOLDER_IDLE_SECS` | no | `3600` | How long the sidecar keeps a folder's IDLE watch open after its last use before releasing it. |
 | `SIDECAR_AUTOSYNC_SECS` | no | sidecar default | Background sync interval; see `docs/DESIGN_V1.md`. |
 | `RECONNECT_INITIAL_MS`, `RECONNECT_MAX_MS`, `RECONNECT_HEALTHY_MS` | no | `1000`, `60000`, `30000` | Reconnect backoff bounds (`min(60s, 1s*2^n)` with full jitter) and the healthy period that resets it. For tests only. |
-| `NODE_EXTRA_CA_CERTS` | no | none | Node's own extra CA file (private CA for IMAP TLS on the Node path). Set it together with `SIDECAR_EXTRA_CA_FILE`; with Docker via a `docker-compose.override.yml` (INSTALL.md section 7). |
+| `NODE_EXTRA_CA_CERTS` | no | none | Node's own extra CA file (private CA for IMAP TLS). Covers the connection test, writes and, with `IMAP_TLS_RELAY` on (the default), all sidecar reads. Set it together with `SIDECAR_EXTRA_CA_FILE`; with Docker via a `docker-compose.override.yml` (INSTALL.md section 7). |
 
 The compose file forwards the variables it names (see `.env.example`); to set others, add them under `environment:` in a `docker-compose.override.yml`. The sidecar does not inherit the full environment, only the variables the bridge passes on explicitly.
 
