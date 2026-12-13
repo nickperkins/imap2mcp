@@ -346,4 +346,18 @@ describe("https BASE_URL", () => {
     expect(clientIp(ev("6.6.6.6, 203.0.113.9"))).toBe("203.0.113.9"); // last entry = what the one trusted proxy saw
     expect(clientIp(ev())).toBe("10.0.0.1");
   });
+
+  it("login: the global failure ceiling answers 429 to a fresh address after failures spread over many addresses", async () => {
+    const xff = (n: number) => ({ "x-forwarded-for": `203.0.113.${n}` });
+    const c = new Client(t.base);
+    await c.session();
+    // 50 failures, each from its own address (so no per-address limit is involved)
+    for (let i = 1; i <= 50; i++) expect((await c.req("POST", "/api/login", { body: { password: "wrong" }, headers: xff(i) })).status, `attempt ${i}`).toBe(401);
+    const r = await c.req("POST", "/api/login", { body: { password: "wrong" }, headers: xff(200) });
+    expect(r.status).toBe(429);
+    expect(r.headers.get("retry-after")).toMatch(/^\d+$/);
+    expect(await err(r)).toEqual({ code: "too_many_requests", message: "Too many attempts, try again later" });
+    // the OAuth side is not affected
+    expect((await c.req("POST", "/oauth/token", { body: {}, headers: xff(201) })).status).toBe(200);
+  });
 });

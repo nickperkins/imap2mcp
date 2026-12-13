@@ -2,7 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { config } from "../core/config";
 import { banner, log, registerSecret } from "../core/log";
 import { adminExists } from "./requireAdmin";
-import { createRateLimiter } from "./rateLimit";
+import { createFailureCeiling, createRateLimiter } from "./rateLimit";
 
 export const MIN_PASSWORD = 12;
 
@@ -42,5 +42,12 @@ export function clearBootstrapToken(): void {
 }
 
 export const loginLimiter = createRateLimiter({ windowMs: 15 * 60_000, max: 10 });
+/**
+ * Failed logins across ALL callers. The per-key limit above is only as strong as the attacker's supply of keys (an IPv6
+ * subscriber or a botnet has plenty), so this caps total guesses per window. While it is exhausted `/api/login` answers
+ * 429 for everyone, the owner included: a deliberate trade of owner lockout during an attack for bounded guessing. A
+ * successful login does not reset it. MCP/OAuth requests never touch it.
+ */
+export const loginFailureCeiling = createFailureCeiling({ windowMs: 15 * 60_000, max: 50 });
 export const setupLimiter = createRateLimiter({ windowMs: 15 * 60_000, max: 10 });
 export const TOO_MANY_ATTEMPTS = "Too many attempts, try again later";
