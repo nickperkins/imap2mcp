@@ -196,6 +196,40 @@ describe.skipIf(!haveOpenssl)("session, setup, login, logout lifecycle", () => {
     expect((await adminLogin(b, pw)).status).toBe(204); // the admin itself persisted
   });
 
+  it("logout ends every copy of the session, and a copied cookie stays dead after a restart", async () => {
+    const b = admin(), other = admin();
+    await adminLogin(b, pw);
+    await adminLogin(other, pw);
+    const copy = b.cookies();
+    expect((await b.postWithCsrf("/api/logout")).status).toBe(204);
+    expect((await other.get("/api/overview")).status).toBe(401); // logout signs out every session, not just this one
+    await bare.restart(); // the old in-memory bookkeeping is gone; the revocation lives in the database
+    const thief = admin();
+    thief.setCookieHeader(copy);
+    expect((await thief.get("/api/overview")).status).toBe(401);
+    expect(await thief.session()).toMatchObject({ authenticated: false });
+    const again = admin();
+    expect((await adminLogin(again, pw)).status).toBe(204); // logging in after a logout works
+    expect((await again.get("/api/overview")).status).toBe(200);
+  });
+
+  it("the documented password reset (delete the admin row, restart, /setup) invalidates cookies issued before it, even with the same password", async () => {
+    const b = admin();
+    await adminLogin(b, pw);
+    expect((await b.get("/api/overview")).status).toBe(200);
+    const copy = b.cookies();
+    bare.srv.db().prepare("DELETE FROM admin").run();
+    await bare.restart();
+    expect((await admin().postWithCsrf("/api/setup", { token: bare.bootstrap, password: pw, password2: pw })).status).toBe(204);
+    const thief = admin();
+    thief.setCookieHeader(copy); // the new admin row has epoch 0 again, but a new password hash
+    expect((await thief.get("/api/overview")).status).toBe(401);
+    expect((await thief.session())).toMatchObject({ authenticated: false });
+    const again = admin();
+    expect((await adminLogin(again, pw)).status).toBe(204);
+    expect((await again.get("/api/overview")).status).toBe(200);
+  });
+
   it("a session whose admin row has been removed is no longer an admin session", async () => {
     const b = admin();
     await adminLogin(b, pw);

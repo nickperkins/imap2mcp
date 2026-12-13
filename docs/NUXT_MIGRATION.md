@@ -42,7 +42,7 @@ test/                        vitest (unit + integration), helpers talk to the JS
 
 Conventions
 - JSON in and out. Success: 200 with a body, or 204 without. Errors: `{ "error": { "code": string, "message": string } }` with 400 (validation), 401 (not signed in), 403 (CSRF / forbidden), 404, 409, 429, 500. Messages are the human strings the old UI showed.
-- Cookie `imap2mcp.sid` (sealed h3 session, `httpOnly`, `sameSite=lax`, `secure` iff `BASE_URL` is https, 24 h). Server-side state is only inside the sealed cookie: `{ admin?: true, csrf?: string, returnTo?: string }`.
+- Cookie `imap2mcp.sid` (sealed h3 session, `httpOnly`, `sameSite=lax`, `secure` iff `BASE_URL` is https, 24 h). Session state is inside the sealed cookie: `{ admin?: true, epoch?: number, pwf?: string, csrf?: string, returnTo?: string }`. `epoch` and `pwf` bind a signed-in session to the `admin` row (`session_epoch`, and a fingerprint of `password_hash`); a mismatch is an anonymous session. `POST /api/logout` of a signed-in session bumps `session_epoch`, which ends every copy of every admin session, also after a restart.
 - Every non-GET/HEAD request under `/api` must send `X-CSRF-Token: <session.csrf>` and `Content-Type: application/json`; otherwise 403 `csrf`. The token comes from `GET /api/session`.
 - All routes except `session`, `setup`, `login` require an admin session (401 otherwise). `setup` and `login` are rate limited as today.
 - Types of every DTO live in `shared/types/api.ts`.

@@ -59,7 +59,7 @@ docker compose logs imap-bridge | grep -A1 "bootstrap token"
 
 Then:
 
-1. Open `${BASE_URL}/setup` (or just `${BASE_URL}/`, which sends you there until an admin exists), paste the bootstrap token and choose the admin password (min. 12 characters). After this, `/setup` returns 404 permanently. You can fix the token in advance with `ADMIN_BOOTSTRAP_TOKEN`.
+1. Open `${BASE_URL}/setup` (or just `${BASE_URL}/`, which sends you there until an admin exists), paste the bootstrap token and choose the admin password (min. 12 characters). After this, `/setup` returns 404 permanently. You can fix the token in advance with `ADMIN_BOOTSTRAP_TOKEN` (at least 32 characters).
 2. Add a mailbox (host, TLS port, username, password), run **Test connection**, and pick the **Drafts folder** from the server's folder list.
 3. Point your MCP client at `${BASE_URL}/mcp`. It discovers OAuth, registers, and sends you to the consent screen, where you choose which mailbox access to allow. Afterwards refine the rules per folder and operation under **Clients**, revoke a client or its tokens, all with effect on the next call.
 
@@ -95,7 +95,7 @@ Node 26 (LTS) or newer. `ENCRYPTION_KEY` (64 hex characters) is accepted as an a
 | `PORT` | no | Listen port, default 3000. `HOST` sets the listen address (the image uses `0.0.0.0`). |
 | `REGISTRATION_MODE` | no | `dynamic` (default, RFC 7591; registration grants nothing) or `admin` (clients are created in the UI only). |
 | `ALLOW_PRIVATE_HOSTS` | no | Comma list of mailbox host names that may resolve to private/loopback addresses. Matched by exact host name. |
-| `ADMIN_BOOTSTRAP_TOKEN` | no | Fixed one-time bootstrap token instead of a random one. |
+| `ADMIN_BOOTSTRAP_TOKEN` | no | Fixed one-time bootstrap token (at least 32 characters) instead of a random one. |
 | `CORS_ORIGIN` | no | CORS origin for the machine-facing endpoints. |
 | `SIDECAR_BIN` | no | Path of the sidecar binary. Default `sidecar/bin/sidecar`. |
 | `SIDECAR_DISABLED` | no | `1` uses the v0 direct IMAP read path. Debugging only; bypasses the sidecar and its cache. |

@@ -2,8 +2,11 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { deleteCookie, getSession, updateSession, type H3Event, type SessionConfig } from "h3";
 import { config } from "../core/config";
 
-/** Contents of the sealed `imap2mcp.sid` cookie. */
-export interface AdminSession { admin?: true; csrf?: string; returnTo?: string }
+/**
+ * Contents of the sealed `imap2mcp.sid` cookie. `epoch` and `pwf` bind a signed-in session to the admin row
+ * (`session_epoch`, fingerprint of `password_hash`); see `isCurrentAdminSession`.
+ */
+export interface AdminSession { admin?: true; epoch?: number; pwf?: string; csrf?: string; returnTo?: string }
 
 export const SESSION_COOKIE = "imap2mcp.sid";
 export const SESSION_MAX_AGE_S = 24 * 60 * 60;
@@ -30,10 +33,11 @@ export function newCsrfToken(): string {
 }
 
 /**
- * Sealed cookies are stateless, so a copy of a signed-in cookie would stay valid until it expires even after logout
- * or re-login. This in-memory set of retired *authenticated* session ids closes that (single process, like the SQLite
- * deployment); entries live exactly as long as the cookie could (24 h). A restart empties it, as it did the old
- * in-memory session store.
+ * Sealed cookies are stateless. Logout and password changes are enforced persistently through the admin row (epoch,
+ * password fingerprint), but a new login deliberately does not log out the admin's other browsers. This in-memory set
+ * of retired *authenticated* session ids makes a login supersede the cookie it replaces (single process, like the
+ * SQLite deployment); entries live exactly as long as the cookie could (24 h). A restart empties it; the 24 h expiry
+ * still bounds a copy of a superseded cookie.
  */
 const retired = new Map<string, number>();
 const RETIRED_MAX = 10_000;
@@ -52,7 +56,7 @@ interface Live { id: string; createdAt: number; data: AdminSession }
 
 async function load(event: H3Event): Promise<Live> {
   const s = (await getSession<AdminSession>(event, sessionConfig())) as unknown as Live;
-  if (retired.has(s.id)) { // a replayed copy of a logged-out / superseded cookie: behave like no session at all
+  if (retired.has(s.id)) { // a replayed copy of a superseded cookie: behave like no session at all
     s.id = randomUUID();
     s.createdAt = Date.now();
     s.data = Object.create(null);
@@ -69,17 +73,15 @@ export async function updateAdminSession(event: H3Event, patch: Partial<AdminSes
   await updateSession<AdminSession>(event, sessionConfig(), patch);
 }
 
-/** Drop the session: the cookie is deleted and (if it was signed in) can never be used again. */
+/** Drop the session: the cookie is deleted. Revoking copies of it is the caller's job (`revokeAdminSessions`). */
 export async function clearAdminSession(event: H3Event): Promise<void> {
-  const s = await load(event);
-  if (s.data.admin === true) retire(s.id, s.createdAt);
   const sessions = event.context.sessions as Record<string, unknown> | undefined;
   if (sessions) delete sessions[SESSION_COOKIE];
   const { maxAge: _m, ...opts } = sessionCookieOptions(config.isHttps);
   deleteCookie(event, SESSION_COOKIE, opts);
 }
 
-/** Regenerate the session id (fixation defence): drops old contents, then applies `patch`. */
+/** Regenerate the session id (fixation defence): retires the old signed-in id, drops old contents, then applies `patch`. */
 export async function regenerateAdminSession(event: H3Event, patch: Partial<AdminSession>): Promise<void> {
   const s = await load(event);
   if (s.data.admin === true) retire(s.id, s.createdAt);

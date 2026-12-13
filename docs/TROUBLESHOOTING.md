@@ -30,7 +30,7 @@ Read the first `FATAL` line in `docker compose logs imap-bridge`.
 | `FATAL: Cannot read ENCRYPTION_KEY_FILE (...): EACCES` | The key file is not readable by uid 1000: `sudo chown 1000:1000 secrets/imap2mcp_key`. |
 | `... must contain a 32-byte key encoded as 64 hex chars or base64` / `all-zero key` | The file content is wrong. Regenerate only for a fresh install; for existing data you need the original (RECOVERY.md). |
 | `FATAL: Invalid configuration: - SESSION_SECRET is required` / `must be at least 32 characters` | Set `SESSION_SECRET` in `.env` (`openssl rand -hex 32`). |
-| `Invalid configuration: - BASE_URL is not a valid URL` / `REGISTRATION_MODE must be...` | Fix `.env`. |
+| `Invalid configuration: - BASE_URL is not a valid URL` / `REGISTRATION_MODE must be...` / `ADMIN_BOOTSTRAP_TOKEN must be at least 32 characters` | Fix `.env`. |
 | `FATAL: database could not be opened or migrated` with `SQLITE_CANTOPEN` | `data/` is not writable by uid 1000 (`sudo chown 1000:1000 data`). |
 | same, with `SQLITE_NOTADB` / `malformed` | The database file is damaged or not a database: RECOVERY.md "Corrupt database". |
 | same, with `Database migration failed` | The original database is untouched and a `backups/bridge-...-pre-<n>.db` exists. Keep the log, see UPGRADING.md; report it. |
@@ -67,6 +67,6 @@ The container restarts automatically (`restart: unless-stopped`); `docker compos
 
 ## Misc
 
-- Admin sessions are sealed cookies (no server-side session store, so there is no `MemoryStore` warning and a restart does not sign you out). You are signed out when the 24 h cookie expires, after you log out, or when `SESSION_SECRET` changes; OAuth tokens are unaffected. The first start of the Nuxt release after the Express release asks for one fresh login (UPGRADING.md).
+- Admin sessions are sealed cookies (no server-side session store, so there is no `MemoryStore` warning and a restart does not sign you out). You are signed out when the 24 h cookie expires, after you log out (this signs out every browser), when the owner password is reset, or when `SESSION_SECRET` changes; OAuth tokens are unaffected. The first start of the Nuxt release after the Express release asks for one fresh login (UPGRADING.md).
 - Increase log detail with `LOG_LEVEL=debug` in `.env`, then `docker compose up -d` (not `restart`: that keeps the old environment). Secrets stay redacted.
 - Docker reports `unhealthy` only for failed liveness (`/healthz`). A wrong key does not make the container unhealthy on purpose; look at `/readyz`.

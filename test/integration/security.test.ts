@@ -301,7 +301,7 @@ describe.skipIf(!haveOpenssl)("TLS validation and SSRF policy on mailbox connect
 describe.skipIf(!haveOpenssl)("admin bootstrap, CSRF, sessions", () => {
   it("/setup: locked to the bootstrap token, then 404 forever; password cannot be re-set", async () => {
     const w = makeWorkdir();
-    const fixed = "fixed-bootstrap-" + randomBytes(8).toString("hex");
+    const fixed = "fixed-bootstrap-" + randomBytes(16).toString("hex");
     const srv = await startServer({ work: w, env: { ADMIN_BOOTSTRAP_TOKEN: fixed } });
     try {
       expect(bootstrapTokenFrom(srv.output())).toBe(fixed);

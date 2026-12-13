@@ -37,6 +37,14 @@ describe("master key (fail closed)", () => {
     expect(() => loadConfig({ SESSION_SECRET: "short" })).toThrow(/32/);
     expect(loadConfig({ SESSION_SECRET: "x".repeat(32) }).registrationMode).toBe("dynamic");
   });
+  it("config rejects an ADMIN_BOOTSTRAP_TOKEN shorter than 32 characters; unset or empty is fine", () => {
+    const base = { SESSION_SECRET: "x".repeat(32) };
+    expect(() => loadConfig({ ...base, ADMIN_BOOTSTRAP_TOKEN: "t".repeat(31) })).toThrow(/ADMIN_BOOTSTRAP_TOKEN must be at least 32/);
+    expect(() => loadConfig({ ...base, ADMIN_BOOTSTRAP_TOKEN: " " + "t".repeat(30) + " " })).toThrow(/ADMIN_BOOTSTRAP_TOKEN/); // length is of the trimmed value
+    expect(loadConfig({ ...base, ADMIN_BOOTSTRAP_TOKEN: "t".repeat(32) }).adminBootstrapToken).toBe("t".repeat(32));
+    expect(loadConfig({ ...base }).adminBootstrapToken).toBeUndefined();
+    expect(loadConfig({ ...base, ADMIN_BOOTSTRAP_TOKEN: "  " }).adminBootstrapToken).toBeUndefined();
+  });
 });
 
 describe("encrypt/decrypt", () => {

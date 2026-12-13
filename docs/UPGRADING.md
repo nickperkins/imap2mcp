@@ -54,6 +54,13 @@ The web UI and server were rebuilt on Nuxt 4 / Nitro (a single-page admin UI at 
 - **Entrypoint.** The image starts `node .output/server/index.mjs` (it was `node dist/index.js`) and still listens on `PORT` (default 3000). A `command:` or `entrypoint:` override in your own compose file must be updated; the stock `docker-compose.yml` needs no change. The audit export is still `node dist/audit/cli.js`.
 - **Rollback** to the Express image is possible with the same database, because no migration was added; admin sessions end again.
 
+## Admin session hardening (migration 0003)
+
+- **One migration**: `0003_admin_session_epoch` adds `admin.session_epoch`, so the first start backs up the database as described above.
+- **Admin sessions end once.** Session cookies issued before the upgrade do not carry the new `epoch` and `pwf` claims and are not accepted: sign in again. After that, logout ends every copy of the admin session, also across restarts.
+- **The password hash is upgraded on your next login.** A hash made with the old scrypt cost (N=2^15) keeps working; the login that follows the upgrade stores a new N=2^17 hash. Sessions are bound to the stored hash, so other browsers that were signed in before that login are signed out once.
+- **`ADMIN_BOOTSTRAP_TOKEN` must be at least 32 characters**, or the service refuses to start. Unset it (the usual case after setup) or use a longer value.
+
 ## Manual backup (online)
 
 The container has no `sqlite3` binary; use the bundled Node module. This takes a consistent snapshot while the server is running:

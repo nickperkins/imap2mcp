@@ -9,6 +9,8 @@ export const admin = sqliteTable(
     id: integer("id").primaryKey(),
     passwordHash: text("password_hash").notNull(),
     createdAt: text("created_at").notNull().default(now),
+    /** Bumped on logout: every admin session cookie carries the epoch it was issued under and dies when it no longer matches. */
+    sessionEpoch: integer("session_epoch").notNull().default(0),
   },
   (t) => [check("admin_single_row", sql`${t.id} = 1`)]
 );

@@ -4,6 +4,7 @@ import { hashPassword } from "../core/auth/password";
 import { apiError } from "../utils/apiError";
 import { bootstrapTokenMatches, clearBootstrapToken, MIN_PASSWORD, setupAvailable, setupLimiter, TOO_MANY_ATTEMPTS } from "../utils/bootstrap";
 import { readJsonBody } from "../utils/readJson";
+import { adminClaims } from "../utils/requireAdmin";
 import { enforceRateLimit } from "../utils/rateLimit";
 import { newCsrfToken, regenerateAdminSession } from "../utils/session";
 
@@ -24,7 +25,7 @@ export default defineEventHandler(async (event) => {
   }
   clearBootstrapToken();
   const csrf = newCsrfToken();
-  await regenerateAdminSession(event, { admin: true, csrf });
+  await regenerateAdminSession(event, { ...adminClaims(hash, 0), csrf }); // a fresh admin row starts at epoch 0
   setResponseHeader(event, "X-CSRF-Token", csrf); // the old token died with the old session
   return sendNoContent(event);
 });
