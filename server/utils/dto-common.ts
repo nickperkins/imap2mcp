@@ -24,8 +24,18 @@ export function getClientRow(clientId: string): ClientRow | undefined {
   return getDb().prepare("SELECT client_id, client_name, redirect_uris, disabled, created_at FROM oauth_clients WHERE client_id = ?").get(clientId) as ClientRow | undefined;
 }
 
-/** Name shown for a client: the old UI printed "(unnamed)" when the client registered without a name. */
-export const clientDisplayName = (name: string | null): string => name || "(unnamed)";
+/**
+ * Client names are chosen by the client. Control (Cc) and format (Cf: bidi overrides, zero-width characters)
+ * code points could make a name look like another one on the consent page, so they are dropped, whitespace is
+ * collapsed and the result is trimmed and capped. Anything that is not a string becomes "".
+ */
+export function sanitizeClientName(v: unknown, max = 100): string {
+  if (typeof v !== "string") return "";
+  return v.replace(/\s+/gu, " ").replace(/[\p{Cc}\p{Cf}]/gu, "").replace(/ {2,}/g, " ").trim().slice(0, max).trim();
+}
+
+/** Name shown for a client: the old UI printed "(unnamed)" when the client registered without a name. Legacy rows are sanitised on read. */
+export const clientDisplayName = (name: string | null): string => sanitizeClientName(name) || "(unnamed)";
 
 export function toClientSummary(c: ClientRow): ClientSummary {
   return { clientId: c.client_id, clientName: clientDisplayName(c.client_name), createdAt: isoTs(c.created_at), disabled: !!c.disabled, kind: clientKind(c.redirect_uris) };
@@ -74,4 +84,4 @@ export function parseGrantList(v: unknown): { mailboxId: string; capability: Cap
 }
 
 /** Name shown on the consent page: the old page fell back to the client id. */
-export const clientDisplayNameOrId = (c: ClientRow): string => c.client_name || c.client_id;
+export const clientDisplayNameOrId = (c: ClientRow): string => sanitizeClientName(c.client_name) || c.client_id;

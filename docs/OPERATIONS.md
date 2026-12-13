@@ -30,6 +30,7 @@ Step-by-step installation: `docs/INSTALL.md`. Upgrades and rollback: `docs/UPGRA
 | `HOST` | no | `0.0.0.0` (set by the image) | Listen address of the Nitro server (`NITRO_HOST` wins if set). |
 | `HOST_PORT` | no (compose) | `3000` | Port published on `127.0.0.1` by `docker-compose.yml`. |
 | `REGISTRATION_MODE` | no | `dynamic` | `dynamic` (RFC 7591, grants nothing) or `admin` (clients created in the UI only). |
+| `DCR_ALLOWED_REDIRECT_URIS` | no | unset (any valid URI) | Comma list of exact redirect URIs that dynamic registration accepts, e.g. `https://claude.ai/api/mcp/auth_callback`. Other URIs are refused with `invalid_redirect_uri`. Without it, anyone can register a client with their own redirect URI and a name like "Claude", and send you the consent link. Entries must be valid redirect URIs (https, or http on localhost, no fragment) or the process exits at startup. Has no effect in `admin` mode. |
 | `ALLOW_PRIVATE_HOSTS` | no | empty | Comma list of mailbox host names allowed to resolve to private/loopback addresses (exact match). |
 | `ADMIN_BOOTSTRAP_TOKEN` | no | random, printed on first run | Fixed one-time `/setup` token. Unset it after setup. |
 | `CORS_ORIGIN` | no | reflect | CORS origin for `/mcp` and the OAuth machine endpoints (never with credentials). |
@@ -68,7 +69,7 @@ Unauthenticated, rate limited (120 requests per minute per client IP), `Cache-Co
 
 ## Startup behavior (fail closed)
 
-The process exits with `FATAL: ...` and a non-zero code for: no key configured, unreadable key file, key not 32 bytes hex/base64, all-zero key, the placeholder key from older example files, missing or short `SESSION_SECRET` (or unreadable `SESSION_SECRET_FILE`), invalid `REGISTRATION_MODE` or `BASE_URL`. A syntactically valid but **wrong** key does not stop startup (the admin UI must stay reachable so you can re-enter passwords); instead `/readyz` returns 503 with `"key":"fail"`, every operation on a mailbox whose secret cannot be decrypted fails, and no IMAP login is attempted with garbage. If tools suddenly fail after a redeploy, check `/readyz` and that the same key file is mounted. A database that cannot be opened, or a failed migration, stops startup with a `FATAL` log line and leaves the file untouched.
+The process exits with `FATAL: ...` and a non-zero code for: no key configured, unreadable key file, key not 32 bytes hex/base64, all-zero key, the placeholder key from older example files, missing or short `SESSION_SECRET` (or unreadable `SESSION_SECRET_FILE`), invalid `REGISTRATION_MODE`, `BASE_URL` or `DCR_ALLOWED_REDIRECT_URIS`. A syntactically valid but **wrong** key does not stop startup (the admin UI must stay reachable so you can re-enter passwords); instead `/readyz` returns 503 with `"key":"fail"`, every operation on a mailbox whose secret cannot be decrypted fails, and no IMAP login is attempted with garbage. If tools suddenly fail after a redeploy, check `/readyz` and that the same key file is mounted. A database that cannot be opened, or a failed migration, stops startup with a `FATAL` log line and leaves the file untouched.
 
 ## Key handling
 

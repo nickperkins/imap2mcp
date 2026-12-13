@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ApiError } from "~/composables/useApi";
+import { httpRedirectUrl, protocolErrorOf, type ProtocolError } from "~/composables/redirectTarget";
 import type { AuthorizeDecision, AuthorizeRedirect, AuthorizeRequest, GrantsUpdate } from "~~/shared/types/api";
 
 definePageMeta({ layout: { name: "auth", props: { wide: true } } });
@@ -12,6 +13,8 @@ type Phase = "loading" | "ready" | "error" | "redirecting" | "done";
 const phase = ref<Phase>("loading");
 const request = ref<AuthorizeRequest | null>(null);
 const loadError = ref("");
+/** A protocol error the client is to hear about. Never followed automatically: the registered redirect URI is attacker-chosen under open registration. */
+const protocolError = ref<ProtocolError | null>(null);
 const submitError = ref("");
 const busy = ref(false);
 
@@ -27,14 +30,16 @@ function oauthQuery(): Record<string, string> {
   return q;
 }
 
-/** Only ever navigate to an absolute http(s) URL (the client's registered redirect URI). */
 function go(redirectTo: unknown): boolean {
-  if (typeof redirectTo !== "string") return false;
-  let u: URL;
-  try { u = new URL(redirectTo); } catch { return false; }
-  if (u.protocol !== "https:" && u.protocol !== "http:") return false;
-  window.location.assign(u.toString());
+  const url = httpRedirectUrl(redirectTo);
+  if (!url) return false;
+  window.location.assign(url);
   return true;
+}
+
+/** Explicit click on the error screen: the only way a protocol error ever leaves this page. */
+function returnToApplication() {
+  if (protocolError.value) go(protocolError.value.url);
 }
 
 const isRedirect = (r: AuthorizeRequest | AuthorizeRedirect): r is AuthorizeRedirect => "redirectTo" in r;
@@ -42,12 +47,14 @@ const isRedirect = (r: AuthorizeRequest | AuthorizeRedirect): r is AuthorizeRedi
 async function load() {
   phase.value = "loading";
   loadError.value = "";
+  protocolError.value = null;
   try {
     const res = await api.get<AuthorizeRequest | AuthorizeRedirect>("/oauth/authorize", { query: oauthQuery() });
     if (isRedirect(res)) {
-      // A protocol error the client must hear about (e.g. unsupported response_type): back to the client, as before.
-      if (go(res.redirectTo)) phase.value = "redirecting";
-      else { loadError.value = "The authorization server returned an invalid redirect."; phase.value = "error"; }
+      // A protocol error the client must hear about (e.g. unsupported response_type). Shown, not followed.
+      protocolError.value = protocolErrorOf(res.redirectTo);
+      if (!protocolError.value) loadError.value = "The authorization server returned an invalid redirect.";
+      phase.value = "error";
       return;
     }
     request.value = res;
@@ -103,7 +110,17 @@ onBeforeUnmount(() => window.removeEventListener("pageshow", onPageShow));
 
     <div v-else-if="phase === 'error'" class="grid gap-3.5">
       <h1>Authorization error</h1>
-      <ErrorAlert :error="loadError" />
+      <template v-if="protocolError">
+        <p class="text-muted-foreground">
+          The authorization request is invalid: <code class="font-mono">{{ protocolError.code }}</code><template v-if="protocolError.description"> ({{ protocolError.description }})</template>.
+        </p>
+        <p class="text-muted-foreground text-[13px]">
+          Only continue if you started this sign-in yourself. Returning sends your browser to:
+        </p>
+        <p class="font-mono text-xs break-all" data-testid="protocol-error-url">{{ protocolError.url }}</p>
+        <div><Button type="button" variant="outline" @click="returnToApplication">Return to application</Button></div>
+      </template>
+      <ErrorAlert v-else :error="loadError" />
     </div>
 
     <div v-else-if="phase === 'done'" class="grid gap-3.5">

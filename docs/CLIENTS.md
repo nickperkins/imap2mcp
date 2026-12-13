@@ -46,6 +46,8 @@ curl -s -X POST $B/mcp -H "authorization: Bearer $API_TOKEN" -H 'content-type: a
 
 Dynamic registration is unauthenticated by nature (RFC 7591). The record is inert, but it is storage on your server; use `admin` mode if the endpoint is publicly reachable and you want to avoid that.
 
+If you need dynamic registration on a public server, set `DCR_ALLOWED_REDIRECT_URIS` (comma list, exact match), e.g. `https://claude.ai/api/mcp/auth_callback`. Registration with any other redirect URI is then refused with `invalid_redirect_uri`, so an attacker cannot register their own callback under a name like "Claude" and send you the consent link. Client names are shown with control and invisible Unicode characters removed. The consent page never forwards you to a client automatically when the request is malformed: it shows the error and the destination, and you choose whether to continue.
+
 ## Token lifetimes
 
 | Token | Lifetime | Notes (verified) |
