@@ -117,5 +117,5 @@ See `docs/UPGRADING.md`: automatic pre-migration backup, failed migrations abort
 | Client gets `FORBIDDEN` on everything | No grants for that client, or the token was consented without that capability. Edit grants; for a capability beyond the token's scopes the client must authorize again. |
 | `UNKNOWN_OUTCOME` from `create_draft` / `move_message` | A write may or may not have reached the server. Check the Drafts or target folder before retrying; the server never retries writes itself. |
 | `STALE_REFERENCE` | The folder's UIDVALIDITY changed. Search again to get fresh references. |
-| 429 on login or token endpoint | In-memory rate limit; wait or restart the process. |
+| 429 on login or token endpoint | In-memory rate limit; wait for `Retry-After` or restart the process. Login also has a global limit of 50 failed attempts per 15 minutes across all addresses: after a burst of wrong passwords, even the right password gets 429 until the window passes. Token and revoke requests are limited per registered client (60 per 15 minutes) and per IP (600 per 15 minutes). |
 | Mailbox `auth_failed` | Credentials rejected; automatic attempts stopped. Fix at the provider, then **Retry** or edit the password (RECOVERY.md). |

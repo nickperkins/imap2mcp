@@ -350,7 +350,7 @@ describe("protocol endpoints (built server)", () => {
   });
 
   describe("rate limits", () => {
-    it("/oauth/token returns the OAuth-style 429 with Retry-After once its window is exhausted", async () => {
+    it("/oauth/token returns the OAuth-style 429 with Retry-After once the caller's window is exhausted", async () => {
       const port = await freePort();
       const dir = mkdtempSync(join(tmpdir(), "imap2mcp-proto-rl-"));
       const r = launch(join(dir, "data"), port);
@@ -363,7 +363,8 @@ describe("protocol endpoints (built server)", () => {
         }
         expect(last!.status).toBe(429);
         expect(Number(last!.headers.get("retry-after"))).toBeGreaterThan(0);
-        expect(await last!.json()).toEqual({ error: "too_many_requests", error_description: "Too many token requests" });
+        // no known client_id: the per-client limiter falls back to this IP's key (60 per 15 min)
+        expect(await last!.json()).toEqual({ error: "rate_limited" });
         // health has its own, larger budget and is unaffected
         expect((await fetch(`${r.base}/healthz`)).status).toBe(200);
       } finally {
