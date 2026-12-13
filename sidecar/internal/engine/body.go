@@ -59,31 +59,56 @@ func (e *Engine) FetchBody(ctx context.Context, id, folder string, uv, uid uint3
 		_ = e.Invalidate(id, folder)
 		return Body{}, errStale("message no longer exists")
 	}
-	b := parseBody(rb.Bytes, maxBytes)
+	b := parseBody(ctx, rb.Bytes, maxBytes)
 	b.Truncated = b.Truncated || rb.Truncated
 	b.Attachments = attachmentsOf(rb.Structure)
 	return b, nil
 }
 
+// clip cuts s to at most max bytes on a rune boundary and replaces invalid
+// UTF-8 with U+FFFD, so one bad byte neither truncates the text nor makes the
+// result exceed max. Work is linear in len(s).
 func clip(s string, max int64) (string, bool) {
-	if int64(len(s)) <= max {
-		return s, false
+	cut := int64(len(s)) > max
+	if cut {
+		s = s[:max]
+		// Drop a rune split by the cut: at most UTFMax-1 trailing bytes.
+		for k := 1; k < utf8.UTFMax && k <= len(s); k++ {
+			if utf8.RuneStart(s[len(s)-k]) {
+				if !utf8.FullRuneInString(s[len(s)-k:]) {
+					s = s[:len(s)-k]
+				}
+				break
+			}
+		}
 	}
-	s = s[:max]
-	for !utf8.ValidString(s) && len(s) > 0 {
-		s = s[:len(s)-1]
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "\uFFFD")
+		// Replacement is 3 bytes per invalid run and can overshoot max.
+		if int64(len(s)) > max {
+			n := int(max)
+			for n > 0 && !utf8.RuneStart(s[n]) {
+				n--
+			}
+			s = s[:n]
+			cut = true
+		}
 	}
-	return s, true
+	return s, cut
 }
 
 // parseBody is best effort: truncated MIME input yields whatever parsed.
-func parseBody(raw []byte, max int64) Body {
+// It stops between parts once ctx is done.
+func parseBody(ctx context.Context, raw []byte, max int64) Body {
 	var out Body
 	mr, err := mail.CreateReader(bytes.NewReader(raw))
 	if err != nil && mr == nil {
 		return out
 	}
 	for {
+		if ctx.Err() != nil {
+			break
+		}
 		p, err := mr.NextPart()
 		if err != nil {
 			break
