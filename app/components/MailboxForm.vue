@@ -24,6 +24,16 @@ function reset() {
 }
 watch(() => props.initial, reset, { immediate: true });
 
+// Editing: the saved password is only kept while host, port and username stay as saved (the server enforces the same rule).
+const targetChanged = computed(() => {
+  const init = props.initial;
+  if (props.mode !== "edit" || !init) return false;
+  return form.host.trim().toLowerCase() !== init.host.toLowerCase()
+    || String(form.port).trim() !== String(init.port)
+    || form.username.trim() !== init.username;
+});
+const passwordRequired = computed(() => props.mode === "create" || targetChanged.value);
+
 const uid = useId();
 const ids = { label: `${uid}-label`, host: `${uid}-host`, port: `${uid}-port`, username: `${uid}-user`, password: `${uid}-pass` };
 const root = useTemplateRef<HTMLFormElement>("root");
@@ -37,7 +47,9 @@ function validate(): MailboxInput | null {
   errors.host = host && host.length <= 253 && !/[\s/@:]/.test(host.replace(/^\[.*\]$/, "x")) ? "" : "A valid host name is required";
   errors.port = Number.isInteger(port) && port >= 1 && port <= 65535 ? "" : "Port must be 1-65535";
   errors.username = username && username.length <= 320 ? "" : "Username is required";
-  errors.password = props.mode === "create" && !form.password ? "Password is required" : "";
+  errors.password = passwordRequired.value && !form.password
+    ? (props.mode === "create" ? "Password is required" : "Enter the password again to use a different host, port or username")
+    : "";
   if (Object.values(errors).some(Boolean)) return null;
   const input: MailboxInput = { label, host, port, username };
   if (form.password) input.password = form.password;
@@ -95,13 +107,16 @@ async function submit() {
         type="password"
         name="password"
         autocomplete="new-password"
-        :required="mode === 'create'"
-        :placeholder="mode === 'edit' ? 'Leave empty to keep the saved password' : undefined"
+        :required="passwordRequired"
+        :placeholder="mode === 'edit' && !targetChanged ? 'Leave empty to keep the saved password' : undefined"
         :aria-invalid="errors.password ? true : undefined"
         :aria-describedby="`${ids.password}-err ${ids.password}-hint`"
       />
       <p :id="`${ids.password}-err`" class="text-danger text-[13px]" :class="{ hidden: !errors.password }">{{ errors.password }}</p>
-      <p :id="`${ids.password}-hint`" class="text-muted-foreground text-[13px]">Stored encrypted. TLS with certificate validation is always on.</p>
+      <p :id="`${ids.password}-hint`" class="text-muted-foreground text-[13px]">
+        Stored encrypted. TLS with certificate validation is always on.
+        <template v-if="targetChanged">The saved password is never sent to a different host, port or username: enter it again.</template>
+      </p>
     </div>
 
     <div>

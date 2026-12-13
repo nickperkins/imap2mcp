@@ -146,6 +146,8 @@ export function isMailboxAuthFailed(mailboxId: string): boolean {
 
 interface Entry {
   connectedAt: number;
+  /** Closed on purpose by forgetMailboxImap: its close is not a flap and must not grow the reconnect backoff. */
+  retired?: boolean;
   client: ImapFlow;
   idle: ReturnType<typeof setTimeout>;
   queue: Promise<unknown>; // serialises operations on the single connection
@@ -153,6 +155,9 @@ interface Entry {
 
 const pool = new Map<string, Entry>();
 const connecting = new Map<string, Promise<Entry>>();
+/** Bumped by forgetMailboxImap: a connect that started before it holds stale credentials and is discarded. */
+const epochs = new Map<string, number>();
+const epochOf = (mailboxId: string): number => epochs.get(mailboxId) ?? 0;
 
 function drop(mailboxId: string, entry: Entry): void {
   clearTimeout(entry.idle);
@@ -181,6 +186,7 @@ async function connect(mailboxId: string): Promise<Entry> {
     if (rem !== undefined && wait < rem - 1_000) await sleep(wait);
     else throw new ImapConnectError("Reconnect backoff in effect", undefined, wait);
   }
+  const epoch = epochOf(mailboxId);
   const creds = getMailboxCredentials(mailboxId);
   const addrs = await assertHostAllowed(creds.host); // SSRF policy on every connect
   const client = new ImapFlow({
@@ -202,6 +208,8 @@ async function connect(mailboxId: string): Promise<Entry> {
     await client.connect();
   } catch (e) {
     try { client.close(); } catch { /* ignore */ }
+    // The mailbox was edited or deleted meanwhile: this outcome belongs to the old credentials and must not count against the new ones.
+    if (epochOf(mailboxId) !== epoch) throw new ImapConnectError("Mailbox changed while connecting");
     if (isAuthFailure(e)) {
       const strike = (authStrikes.get(mailboxId) ?? 0) + 1;
       if (strike >= authStrikeLimit()) {
@@ -220,9 +228,14 @@ async function connect(mailboxId: string): Promise<Entry> {
     log.warn("mailbox connect failed", { mailboxId, errorCode: (e as { code?: string })?.code, nextAttemptInMs: delay });
     throw new ImapConnectError("Could not connect to mailbox", e, delay);
   }
+  if (epochOf(mailboxId) !== epoch) {
+    try { client.close(); } catch { /* ignore */ }
+    throw new ImapConnectError("Mailbox changed while connecting");
+  }
   authStrikes.delete(mailboxId);
   entry.connectedAt = Date.now();
   client.on("close", () => {
+    if (entry.retired) return;
     if (Date.now() - entry.connectedAt >= HEALTHY_AFTER_MS) bstate(mailboxId).failures = 0; // was healthy: reset
     else noteFailure(mailboxId); // flapped quickly: keep growing the delay
     drop(mailboxId, entry);
@@ -247,7 +260,7 @@ async function getEntry(mailboxId: string): Promise<Entry> {
   if (existing) drop(mailboxId, existing);
   let p = connecting.get(mailboxId);
   if (!p) {
-    p = connect(mailboxId).finally(() => connecting.delete(mailboxId));
+    p = connect(mailboxId).finally(() => { if (connecting.get(mailboxId) === p) connecting.delete(mailboxId); });
     connecting.set(mailboxId, p);
   }
   return p;
@@ -285,6 +298,20 @@ export async function withImap<T>(
   const result = entry.queue.then(run, run);
   entry.queue = result.catch(() => undefined);
   return result;
+}
+
+/**
+ * The mailbox was edited (credentials or target) or deleted: close its pooled connection, drop an in-flight connect
+ * and forget its backoff and auth state, so nothing keeps acting with the old credentials. Never throws.
+ */
+export function forgetMailboxImap(mailboxId: string): void {
+  epochs.set(mailboxId, epochOf(mailboxId) + 1);
+  connecting.delete(mailboxId);
+  backoff.delete(mailboxId);
+  authStrikes.delete(mailboxId);
+  authFailedMem.delete(mailboxId);
+  const e = pool.get(mailboxId);
+  if (e) { e.retired = true; drop(mailboxId, e); }
 }
 
 export async function closeAllImap(): Promise<void> {
