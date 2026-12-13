@@ -94,6 +94,7 @@ Node 26 (LTS) or newer. `ENCRYPTION_KEY` (64 hex characters) is accepted as an a
 | `DATA_DIR` | no | Directory of `bridge.db` (SQLite, WAL). Default `./data`. |
 | `PORT` | no | Listen port, default 3000. `HOST` sets the listen address (the image uses `0.0.0.0`). |
 | `REGISTRATION_MODE` | no | `dynamic` (default, RFC 7591; registration grants nothing) or `admin` (clients are created in the UI only). |
+| `DCR_ALLOWED_REDIRECT_URIS` | no | Comma list of exact redirect URIs dynamic registration accepts, e.g. `https://claude.ai/api/mcp/auth_callback`. Anything else gets `invalid_redirect_uri`. Unset: any valid https (or loopback http) URI. Each entry must itself be a valid redirect URI, or startup fails. |
 | `ALLOW_PRIVATE_HOSTS` | no | Comma list of mailbox host names that may resolve to private/loopback addresses. Matched by exact host name. |
 | `ADMIN_BOOTSTRAP_TOKEN` | no | Fixed one-time bootstrap token instead of a random one. |
 | `CORS_ORIGIN` | no | CORS origin for the machine-facing endpoints. |
