@@ -134,9 +134,18 @@ type request struct {
 }
 
 type rpcError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
+	Code    int           `json:"code"`
+	Message string        `json:"message"`
+	Data    *rpcErrorData `json:"data,omitempty"`
 }
+
+// rpcErrorData carries the structured class of an upstream failure
+// (engine.Kind*). The Node layer classifies by it, never by the message.
+type rpcErrorData struct {
+	Kind string `json:"kind"`
+}
+
+func newRPCError(code int, msg string) *rpcError { return &rpcError{Code: code, Message: msg} }
 
 type response struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -180,7 +189,7 @@ func (s *Server) handleConn(c net.Conn) {
 		}
 		var req request
 		if err := json.Unmarshal(line, &req); err != nil {
-			write(response{Error: &rpcError{CodeParse, "parse error"}})
+			write(response{Error: newRPCError(CodeParse, "parse error")})
 			continue
 		}
 		var p struct {
@@ -188,11 +197,11 @@ func (s *Server) handleConn(c net.Conn) {
 		}
 		_ = json.Unmarshal(req.Params, &p)
 		if !s.authOK(p.Auth) {
-			write(response{ID: req.ID, Error: &rpcError{engine.CodeAuth, "unauthorized"}})
+			write(response{ID: req.ID, Error: newRPCError(engine.CodeAuth, "unauthorized")})
 			return // close the connection
 		}
 		if req.JSONRPC != "2.0" || req.Method == "" {
-			write(response{ID: req.ID, Error: &rpcError{CodeInvalidReq, "invalid request"}})
+			write(response{ID: req.ID, Error: newRPCError(CodeInvalidReq, "invalid request")})
 			continue
 		}
 		s.inflight <- struct{}{}
@@ -239,13 +248,16 @@ func (s *Server) dispatch(req request) (resp response) {
 	if err != nil {
 		var ee *engine.Error
 		if errors.As(err, &ee) {
-			resp.Error = &rpcError{ee.Code, ee.Msg}
+			resp.Error = newRPCError(ee.Code, ee.Msg)
+			if ee.Kind != "" {
+				resp.Error.Data = &rpcErrorData{Kind: ee.Kind}
+			}
 		} else if errors.Is(err, errNoMethod) {
-			resp.Error = &rpcError{CodeNoMethod, "method not found"}
+			resp.Error = newRPCError(CodeNoMethod, "method not found")
 		} else if errors.Is(err, context.DeadlineExceeded) {
-			resp.Error = &rpcError{engine.CodeTimeout, "request timed out"}
+			resp.Error = newRPCError(engine.CodeTimeout, "request timed out")
 		} else {
-			resp.Error = &rpcError{engine.CodeInvalidParams, err.Error()}
+			resp.Error = newRPCError(engine.CodeInvalidParams, err.Error())
 		}
 		return
 	}

@@ -2,7 +2,7 @@ import { getMailboxCredentials } from "../imap/mailboxes.js";
 import { assertHostAllowed } from "../imap/ssrf.js";
 import { TlsRelay } from "./tlsRelay.js";
 import { Supervisor, type SupervisorOptions } from "./supervisor.js";
-import { RPC_UNKNOWN_MAILBOX, RPC_UPSTREAM, SidecarRpcError } from "./errors.js";
+import { RPC_UNKNOWN_MAILBOX, SidecarRpcError, isSidecarAuthFailure } from "./errors.js";
 import { log } from "../log.js";
 import { credFingerprint } from "../credFingerprint.js";
 import type { SidecarStatus, StatusSource } from "./status.js";
@@ -88,7 +88,7 @@ export class SidecarService implements StatusSource {
         try {
           await this.supervisor.client.call("open", { ...params });
         } catch (e) {
-          if (e instanceof SidecarRpcError && e.code === RPC_UPSTREAM && /authentication failed/i.test(e.message)) this.authRejected.add(mailboxId);
+          if (isSidecarAuthFailure(e)) this.authRejected.add(mailboxId);
           throw e;
         }
         this.authRejected.delete(mailboxId);
@@ -102,7 +102,7 @@ export class SidecarService implements StatusSource {
   /** Mailbox-scoped RPC. Opens lazily; on -32002 re-opens and retries exactly once. */
   async callMailbox<T = unknown>(mailboxId: string, method: string, params: Record<string, unknown> = {}): Promise<T> {
     await this.ready();
-    // The sidecar answered "authentication failed" for this mailbox earlier. The Node layer short-circuits
+    // The sidecar answered AUTH_FAILED for this mailbox earlier. The Node layer short-circuits
     // calls while its own auth_failed latch is set (tools answer AUTH_FAILED without reaching us), so a call
     // arriving here means the operator pressed Retry or edited the credentials: lift the sidecar's latch and
     // re-open with the stored credentials. At most one login attempt per such call, never a loop.
@@ -112,7 +112,7 @@ export class SidecarService implements StatusSource {
     try {
       return await run();
     } catch (e) {
-      if (e instanceof SidecarRpcError && e.code === RPC_UPSTREAM && /authentication failed/i.test(e.message)) this.authRejected.add(mailboxId);
+      if (isSidecarAuthFailure(e)) this.authRejected.add(mailboxId);
       if (e instanceof SidecarRpcError && e.code === RPC_UNKNOWN_MAILBOX) {
         this.opened.delete(mailboxId);
         await this.ensureOpen(mailboxId, true);

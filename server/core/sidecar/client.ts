@@ -1,5 +1,5 @@
 import net from "node:net";
-import { SidecarRpcError, SidecarTimeoutError, SidecarUnavailableError, RPC_AUTH } from "./errors.js";
+import { SidecarRpcError, SidecarTimeoutError, SidecarUnavailableError, RPC_AUTH, parseSidecarErrorKind } from "./errors.js";
 
 export interface SidecarClientOptions {
   socketPath: string;
@@ -114,7 +114,7 @@ export class SidecarClient {
   }
 
   private onLine(line: string): void {
-    let msg: { id?: unknown; result?: unknown; error?: { code?: number; message?: string } };
+    let msg: { id?: unknown; result?: unknown; error?: { code?: number; message?: string; data?: { kind?: unknown } } };
     try { msg = JSON.parse(line); } catch { return; }
     if (typeof msg.id !== "number") return;
     const p = this.pending.get(msg.id);
@@ -123,7 +123,7 @@ export class SidecarClient {
     clearTimeout(p.timer);
     if (msg.error) {
       const code = Number(msg.error.code ?? -32603);
-      p.reject(new SidecarRpcError(code, String(msg.error.message ?? "Sidecar error")));
+      p.reject(new SidecarRpcError(code, String(msg.error.message ?? "Sidecar error"), parseSidecarErrorKind(msg.error.data?.kind)));
       if (code === RPC_AUTH) this.reset(new SidecarUnavailableError("Sidecar authentication failed"));
     } else {
       p.resolve(msg.result);
