@@ -278,11 +278,11 @@ describe.skipIf(!haveOpenssl)("core tools", () => {
       expect(log().some((l) => /^EXPUNGE\b/.test(l))).toBe(false);
     });
 
-    it("unknown destination: NOT_FOUND and the message stays", async () => {
+    it("unknown destination: FORBIDDEN, exactly like a denied one, and the message stays", async () => {
       const m = s.fake.addMessage(ALICE, "INBOX", msg("stay put"));
       const r = await mcp.call("move_message", { ref: refOf(s, ALICE, "INBOX", m.uid), destination: "Nope/Nowhere" });
       expect(r.isError).toBe(true);
-      expect(r.data.code).toBe("NOT_FOUND");
+      expect(r.data.code).toBe("FORBIDDEN");
       expect(s.fake.folder(ALICE, "INBOX").messages.some((x) => x.uid === m.uid)).toBe(true);
     });
 
