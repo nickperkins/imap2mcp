@@ -3,8 +3,8 @@ import { ImapAuthError, ImapConnectError, ImapTimeoutError } from "../imap/clien
 import { CredentialDecryptError } from "../imap/credentialError.js";
 import { PolicyError } from "../types.js";
 import {
-  RPC_AUTH, RPC_STALE_REFERENCE, RPC_TIMEOUT, RPC_UNKNOWN_MAILBOX, RPC_UPSTREAM,
-  SidecarRpcError, SidecarTimeoutError, SidecarUnavailableError,
+  RPC_AUTH, RPC_STALE_REFERENCE, RPC_TIMEOUT, RPC_UNKNOWN_MAILBOX,
+  SidecarRpcError, SidecarTimeoutError, SidecarUnavailableError, type SidecarErrorKind,
 } from "../sidecar/errors.js";
 
 export type ToolErrorCode =
@@ -48,34 +48,43 @@ export type Classified = "AUTH_FAILED" | "QUOTA_EXCEEDED" | "FOLDER_UNAVAILABLE"
 
 const TIMEOUT_CODES = new Set(["ETIMEDOUT", "ESOCKETTIMEDOUT", "ETIMEOUT", "TimeoutError"]);
 
-/** Classify an imapflow-style error or sidecar RPC text. Returns null when nothing specific is recognised. */
-export function classifyUpstream(e: unknown, text?: string): { kind: Classified; definite: boolean } | null {
+/**
+ * Classify an imapflow-style error. Returns null when nothing specific is recognised.
+ *
+ * AUTH_FAILED comes only from structured signals (`authenticationFailed`, the response code): it latches the
+ * mailbox until the owner intervenes, and the server's free text echoes client-supplied names (a folder called
+ * "login failed"), so no text ever produces it. Free text is consulted only for the non-latching kinds and only
+ * when the server sent no response code at all; a response code, when present, is authoritative.
+ */
+export function classifyUpstream(e: unknown): { kind: Classified; definite: boolean } | null {
   const x = (e ?? {}) as Upstream;
-  const src = `${text ?? ""} ${x.responseText ?? ""} ${x.serverResponseCode ?? ""}`;
   const rc = (x.serverResponseCode ?? "").toUpperCase();
-  const rejected = x.responseStatus === "NO" || x.responseStatus === "BAD";
 
-  if (x.authenticationFailed === true || /^(AUTHENTICATIONFAILED|AUTHORIZATIONFAILED|AUTH)/.test(rc)
-    || /\[(AUTH[A-Z]*)\]|authentication failed|invalid credentials|login failed/i.test(src)) {
+  if (x.authenticationFailed === true || /^(AUTHENTICATIONFAILED|AUTHORIZATIONFAILED|AUTH)/.test(rc)) {
     return { kind: "AUTH_FAILED", definite: true };
   }
-  if (rc === "OVERQUOTA" || rc === "LIMIT" || /over\s?quota|quota exceeded|mailbox (is )?full|\[LIMIT\]/i.test(src)) {
-    return { kind: "QUOTA_EXCEEDED", definite: true };
-  }
-  if (x.mailboxMissing || rc === "NONEXISTENT" || /\[NONEXISTENT\]|nonexist|no such (mail)?box|unknown mailbox|folder not found/i.test(src)) {
-    return { kind: "NOT_FOUND", definite: true };
-  }
-  if (rc === "UNAVAILABLE" || rc === "NOPERM" || rc === "ACCESSDENIED" || /\[(UNAVAILABLE|NOPERM)\]/i.test(src)) {
-    return { kind: "FOLDER_UNAVAILABLE", definite: true };
+  if (rc === "OVERQUOTA" || rc === "LIMIT") return { kind: "QUOTA_EXCEEDED", definite: true };
+  if (x.mailboxMissing || rc === "NONEXISTENT" || rc === "TRYCREATE") return { kind: "NOT_FOUND", definite: true };
+  if (rc === "UNAVAILABLE" || rc === "NOPERM" || rc === "ACCESSDENIED") return { kind: "FOLDER_UNAVAILABLE", definite: true };
+  if (rc === "") {
+    const text = x.responseText ?? "";
+    if (/over\s?quota|quota exceeded|mailbox (is )?full|\[LIMIT\]/i.test(text)) return { kind: "QUOTA_EXCEEDED", definite: true };
+    if (/\[NONEXISTENT\]|nonexist|no such (mail)?box|unknown mailbox|folder not found/i.test(text)) return { kind: "NOT_FOUND", definite: true };
+    if (/\[(UNAVAILABLE|NOPERM)\]/i.test(text)) return { kind: "FOLDER_UNAVAILABLE", definite: true };
   }
   if (x.code && TIMEOUT_CODES.has(x.code)) return { kind: "TIMEOUT", definite: false };
   if (x.name === "SyntaxError" || /^(Parse|Protocol)/i.test(x.code ?? "")
-    || /malformed|unexpected (token|response|character|end)|invalid (server )?(response|reply)|protocol error|parse error|cannot parse/i.test(`${text ?? ""} ${x.message ?? ""}`)) {
+    || /malformed|unexpected (token|response|character|end)|invalid (server )?(response|reply)|protocol error|parse error|cannot parse/i.test(x.message ?? "")) {
     return { kind: "PROTOCOL_ERROR", definite: false };
   }
-  void rejected;
   return null;
 }
+
+/** What each sidecar kind means to the tools. LOGIN_REFUSED (unconfirmed refusal / cooldown) and an absent kind stay generic upstream errors. */
+const SIDECAR_KIND: Partial<Record<SidecarErrorKind, Classified>> = {
+  AUTH_FAILED: "AUTH_FAILED", QUOTA_EXCEEDED: "QUOTA_EXCEEDED", NOT_FOUND: "NOT_FOUND",
+  FOLDER_UNAVAILABLE: "FOLDER_UNAVAILABLE", PROTOCOL_ERROR: "PROTOCOL_ERROR",
+};
 
 /** True when the server explicitly refused a command (NO/BAD or a specific response code): the write was NOT applied. */
 export function isDefiniteRejection(e: unknown): boolean {
@@ -137,9 +146,9 @@ function normalizeInner(e: unknown, mutating: boolean): ToolError {
     if (e.code === RPC_TIMEOUT) return new ToolError("TIMEOUT", "Mailbox operation timed out");
     if (e.code === RPC_AUTH) return new ToolError("UNAVAILABLE", "Mailbox service rejected the bridge");
     if (e.code === RPC_UNKNOWN_MAILBOX) return new ToolError("UNAVAILABLE", "Mailbox service does not know this mailbox yet");
-    const c = classifyUpstream(undefined, e.message);
-    if (c) return fromKind(c.kind, false);
-    if (e.code === RPC_UPSTREAM) return new ToolError("UPSTREAM_ERROR", "Mailbox operation failed"); // never forward sidecar text
+    // By the sidecar's structured kind only: its message is the mail server's text and is never classified or forwarded.
+    const kind = e.kind && SIDECAR_KIND[e.kind];
+    if (kind) return fromKind(kind, false);
     return new ToolError("UPSTREAM_ERROR", "Mailbox operation failed");
   }
   if (e instanceof SidecarTimeoutError) return new ToolError("TIMEOUT", "Mailbox operation timed out");

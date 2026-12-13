@@ -44,6 +44,8 @@ export async function readOp<T>(mailbox: string, fn: () => Promise<T>, rand: () 
     } catch (e) {
       const te = normalizeError(e, false);
       log.warn("read failed", { requestId: currentRequestId(), mailboxId: mailbox, attempt: attempt + 1, errorCode: te.code, cause: describeCause(e) });
+      // The latch is sticky until the owner intervenes, so it follows only a structured AUTH_FAILED (see normalizeError /
+      // classifyUpstream): never the server's free text, which can echo a client-chosen folder name.
       if (te.code === "AUTH_FAILED") markMailboxAuthFailed(mailbox);
       const delay = retryDelayMs(attempt, rand);
       const rem = remainingMs();

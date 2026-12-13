@@ -11,8 +11,8 @@ import (
 
 // ErrLoginRefused is returned when the server refused a login but the refusal
 // is not yet confirmed as bad credentials (or the account is cooling down
-// after such a refusal). The message deliberately avoids the words the Node
-// layer treats as an authentication failure.
+// after such a refusal). The engine reports it as kind LOGIN_REFUSED, never
+// AUTH_FAILED (only ErrAuth, the confirmed latch, is).
 var ErrLoginRefused = errors.New("mail server refused the login; will retry later")
 
 // ErrLoginDeferred is returned during the cooldown that follows a refusal: the
@@ -31,9 +31,8 @@ func (e *loginRefused) Error() string {
 
 func (e *loginRefused) Is(target error) bool { return target == ErrLoginRefused }
 
-// safeCodes are response codes that may be echoed in the RPC error message.
-// The Node layer matches the message against patterns such as "nonexist" and
-// "over quota"; only codes verified not to trip any of them are listed.
+// safeCodes are response codes that may be echoed in the RPC error message
+// (for the operator's log; the Node layer classifies by the RPC error kind).
 var safeCodes = map[string]bool{
 	"AUTHENTICATIONFAILED": true, "AUTHORIZATIONFAILED": true, "EXPIRED": true,
 	"PRIVACYREQUIRED": true, "CONTACTADMIN": true,
