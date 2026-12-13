@@ -115,5 +115,6 @@ Same copy steps as A. Notes for any restore:
 ## Notes
 
 - Pin versions in production (a release tag once they exist, otherwise a commit hash) instead of tracking `main`.
+- The OAuth token-family migration (`oauth_token_family`) only adds nullable `family_id` columns; issued tokens keep working. Tokens issued before the upgrade have no family: they are treated as a family of their own, and reuse detection for those lineages falls back to the previous client, scope and time match until their refresh tokens expire (30 days).
 - Changing `BASE_URL` is not an upgrade: it invalidates all tokens, clients must re-authorize.
 - Restoring a database does not change the key: see RECOVERY.md for key problems.

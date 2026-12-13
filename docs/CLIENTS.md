@@ -50,10 +50,10 @@ Dynamic registration is unauthenticated by nature (RFC 7591). The record is iner
 
 | Token | Lifetime | Notes (verified) |
 |---|---|---|
-| Authorization code | 10 minutes | Single use; second use is refused. |
+| Authorization code | 10 minutes | Single use; second use is refused and revokes the tokens issued from the first use. |
 | Access token | 1 hour (`expires_in: 3600`) | Opaque, 43 base64url characters; only its SHA-256 is stored. Expired, revoked or wrong-audience tokens get 401. |
 | API token | 7, 30, 90 or 365 days, chosen at creation | Created by the owner in the UI. No refresh. Revoked, expired or wrong-audience tokens get 401. |
-| Refresh token | 30 days | Rotated on every use; the previous access token stops working at rotation. Presenting an already-used refresh token is refused and revokes the lineage, so a client that retries a lost refresh response must re-authorize. A refresh cannot request a scope that was not consented. |
+| Refresh token | 30 days | Rotated on every use; the previous access token stops working at rotation. Presenting an already-used refresh token is refused and revokes the whole token family (every token issued from the same authorization code, including narrowed ones), so a client that retries a lost refresh response must re-authorize. A refresh cannot request a scope that was not consented. |
 
 Grants (what a client may do) are separate from token lifetime: grant changes in the UI apply to the next tool call of any live token. A grant added after consent never widens an existing token; the client must authorize again to obtain the extra scope.
 
