@@ -39,7 +39,7 @@ type Options struct {
 	OpTimeout        time.Duration // bound for each watcher protocol operation, default 30 s
 	BackgroundCap    time.Duration // cap for one background sync job, default 300 s
 	WatchScan        time.Duration // how often warm folders are (re)evaluated for watching, default 1 s
-	MaxWatched       int           // watched folders per mailbox (INBOX + warm folders), default 4
+	MaxWatched       int           // watched folders per mailbox (INBOX + warm folders), default and maximum imapx.MaxWatchConns
 	Rand             func() float64
 	DisableID        bool // IMAP_SEND_ID=0: never send the IMAP ID command before login
 	TLSRelaySocket   string // SIDECAR_TLS_RELAY_SOCKET: unix socket of the Node TLS relay; empty = dial upstream directly
@@ -93,8 +93,8 @@ func (o *Options) defaults() {
 	if o.WatchScan <= 0 {
 		o.WatchScan = time.Second
 	}
-	if o.MaxWatched <= 0 {
-		o.MaxWatched = 4
+	if o.MaxWatched <= 0 || o.MaxWatched > imapx.MaxWatchConns {
+		o.MaxWatched = imapx.MaxWatchConns // every watcher holds a connection of its own
 	}
 	if o.Rand == nil {
 		o.Rand = rand.Float64
