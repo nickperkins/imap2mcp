@@ -268,9 +268,22 @@ describe.skipIf(!ok)("v1 policy end to end", () => {
       expect(f.data.folders.map((x: any) => x.path).every((p: string) => p.startsWith("Work/"))).toBe(true);
     });
 
-    it("selectors are case-sensitive and invalid selectors fail closed", async () => {
-      const lower = await mk([...allow("inbox", ...READ_OPS)], "case");
-      expect((await lower.mcp.call("search_messages", { mailbox: box, folder: "INBOX", subject: "visible" })).isError).toBe(true);
+    it("selectors are case-sensitive except INBOX, INBOX folds in rules and requests, invalid selectors fail closed", async () => {
+      // every folder other than the INBOX segment: a lowercase selector does not match
+      const lower = await mk([...allow("sent", ...READ_OPS)], "case");
+      expect((await lower.mcp.call("search_messages", { mailbox: box, folder: "Sent", subject: "sent headers" })).isError).toBe(true);
+      // a leading INBOX segment compares case-insensitively
+      const folded = await mk([...allow("inbox", ...READ_OPS)], "fold");
+      expect((await folded.mcp.call("search_messages", { mailbox: box, folder: "INBOX", subject: "visible" })).isError).toBe(false);
+      // deny INBOX read_body holds however the client spells the folder
+      const c = await mk([...allow("*", ...READ_OPS), ...deny("INBOX", "read_body")], "fold2");
+      const m = await find(c, "INBOX", "inbox visible");
+      for (const spelling of ["INBOX", "inbox", "Inbox"]) {
+        const r = await c.mcp.call("read_message", { ref: { ...m.ref, folder: spelling } });
+        expect(r.isError, `${spelling}: ${r.text}`).toBe(false);
+        expect(r.data.bodyDenied, spelling).toBe(true);
+        expect(r.text, spelling).not.toContain("inbox body zebra");
+      }
       for (const bad of ["IN*", "?NBOX", "[A-Z]NBOX", "**", "", " INBOX", "INBOX/"]) {
         const c = await mk([...allow(bad, ...READ_OPS)], "bad");
         const r = await c.mcp.call("search_messages", { mailbox: box, folder: "INBOX", subject: "visible" });

@@ -75,9 +75,11 @@ async function removeRule(r: Rule) {
     <p class="text-muted-foreground px-[18px] pt-[18px] text-[13px]">
       Presets above expand to allow rules on all folders (<code class="font-mono text-xs">*</code>):
       read = {{ presetText("read") }}; draft = {{ presetText("draft") }}; organize = {{ presetText("organize") }}.
-      A matching <b class="text-foreground">deny</b> always wins; no matching allow means denied. Folder: exact IMAP path (case-sensitive),
-      <code class="font-mono text-xs">*</code>, or <code class="font-mono text-xs">Prefix/*</code> for sub-folders. Renaming a folder
-      on the server makes an exact rule stop matching (fails closed).
+      A matching <b class="text-foreground">deny</b> always wins; no matching allow means denied. Folder: exact IMAP path (case-sensitive, except INBOX),
+      <code class="font-mono text-xs">*</code>, or <code class="font-mono text-xs">Prefix/*</code> for the sub-folders under Prefix, not Prefix itself
+      (add an exact rule for that). A <code class="font-mono text-xs">/</code> stands for the server's folder delimiter, so
+      <code class="font-mono text-xs">Prefix/*</code> also covers <code class="font-mono text-xs">Prefix.Sub</code> on a server that uses
+      <code class="font-mono text-xs">.</code>. Renaming a folder on the server makes an exact rule stop matching (fails closed).
     </p>
 
     <div v-if="listError" class="px-[18px] pt-3"><ErrorAlert :error="listError" /></div>

@@ -16,8 +16,8 @@ All upstream operations of one tool call share a **30 s total budget** (retries 
 
 | Code | When it occurs | Retryable | Operator action |
 |---|---|---|---|
-| `FORBIDDEN` | The token has no grant that reaches the mailbox/operation, or the mailbox is unknown (indistinguishable on purpose). | no | Grant the capability to the client in the admin UI if it was intended. |
-| `NOT_FOUND` | The folder does not exist **or the folder is denied by policy** (no existence oracle), or the message UID no longer exists. | no | None. If unexpected, check the client's folder rules. |
+| `FORBIDDEN` | The token has no grant that reaches the mailbox/operation, or the mailbox is unknown (indistinguishable on purpose). For `move_message` and `set_flags` it is also the answer for a folder that is denied **or does not exist** (the source folder, the destination folder, or a folder of any ref): the two cases are identical on purpose, so the answer does not reveal which folders exist. | no | Grant the capability to the client in the admin UI if it was intended. |
+| `NOT_FOUND` | On read tools (`search_messages`, `read_message`, `get_attachment`): the folder does not exist **or the folder is denied by policy** (no existence oracle), or the message UID no longer exists. Folder names are resolved against the server's folder list first (`inbox` is `INBOX`). | no | None. If unexpected, check the client's folder rules. |
 | `STALE_REFERENCE` | The `uidValidity` in a message ref no longer matches the folder (folder was recreated/renumbered). | no | None; search again to obtain fresh refs. |
 | `INVALID_INPUT` | Bad arguments (date format, cursor, flags, missing Drafts folder configuration, batch size). | no | If "No Drafts folder is configured", set it in the admin UI. |
 | `UNSUPPORTED` | The server supports neither `MOVE` nor `UIDPLUS`, so a safe move is impossible. | no | Use a provider with UIDPLUS or MOVE. |

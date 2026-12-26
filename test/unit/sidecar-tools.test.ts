@@ -25,7 +25,7 @@ const RAW = [
 ].join("\r\n");
 const hdr = (uid: number, date: string, uv = 7) => ({ uid, uidValidity: uv, flags: [], subject: `s${uid}`, from: [], to: [], cc: [], date, messageId: null, size: 1 });
 const backend = {
-  listFolders: vi.fn(async () => ["INBOX", "Work", "Secret"].map((path) => ({ path, delimiter: "/", flags: [] }))),
+  listFolders: vi.fn(async () => ["INBOX", "Work", "BodyOnly", "Secret"].map((path) => ({ path, delimiter: "/", flags: [] }))),
   search: vi.fn(async (_m: string, folder: string, _c: unknown, _l: number, before?: number) => {
     calls.push(`search:${folder}`);
     const all = folder === "INBOX" ? [hdr(3, "2026-01-03"), hdr(1, "2026-01-01")] : [hdr(2, "2026-01-02")];
@@ -60,7 +60,7 @@ beforeEach(() => {
 describe("MCP read paths: policy before and after the backend", () => {
   it("list_folders returns only readable folders and never names denied ones", async () => {
     const r = await listFoldersTool(ctx, { mailbox: "mb" });
-    expect(r.folders.map((f) => f.path)).toEqual(["INBOX", "Work"]);
+    expect(r.folders.map((f) => f.path)).toEqual(["INBOX", "Work", "BodyOnly"]);
   });
 
   it("search without folder queries only allowed folders, merges newest first, never touches Secret", async () => {

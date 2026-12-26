@@ -32,7 +32,9 @@ const CONTROL = /[\x00-\x1f\x7f]/;
 
 /**
  * Valid selectors: '*' (all folders), 'prefix/*' (strictly the sub-folders under "prefix/", at any depth; not "prefix"
- * itself), or an exact IMAP path without wildcards. Case-sensitive. Anything else is invalid and never matches.
+ * itself), or an exact IMAP path without wildcards. Case-sensitive, except that a leading INBOX segment is compared
+ * case-insensitively (IMAP treats INBOX that way). A '/' stands for the server's hierarchy delimiter (see folderMatches).
+ * Anything else is invalid and never matches.
  */
 export function isValidSelector(sel: unknown): sel is string {
   if (typeof sel !== "string" || sel.length === 0 || sel.length > 255 || CONTROL.test(sel)) return false;
@@ -44,16 +46,40 @@ export function isValidSelector(sel: unknown): sel is string {
   return !sel.includes("*");
 }
 
-/** Does a rule selector match a concrete folder path? Invalid selectors/folders never match (fail closed). */
-export function folderMatches(selector: string, folder: string): boolean {
+/** "inbox", "Inbox.Sub", ... -> "INBOX", "INBOX.Sub": only the leading segment (ended by one of `delimiters`) is folded. */
+function canonInbox(path: string, delimiters: readonly string[]): string {
+  if (path.length < 5 || path.slice(0, 5).toLowerCase() !== "inbox") return path;
+  if (path.length > 5 && !delimiters.includes(path[5])) return path;
+  return "INBOX" + path.slice(5);
+}
+
+/**
+ * Does a rule selector match a concrete folder path? Invalid selectors/folders never match (fail closed).
+ *
+ * `delimiter` is the folder's hierarchy delimiter from LIST (null: flat, the folder has no sub-folders). A '/' in the
+ * selector stands for that delimiter: a selector matches literally OR after mapping '/' to the delimiter, so "Finance/*"
+ * covers "Finance.Taxes" on a '.'-delimited server and keeps working on a '/'-delimited one. Omitted means '/'.
+ * 'prefix/*' matches sub-folders only, and a folder without a delimiter only matches '*' and exact selectors.
+ */
+export function folderMatches(selector: string, folder: string, delimiter: string | null = "/"): boolean {
   if (!isValidSelector(selector)) return false;
   if (typeof folder !== "string" || folder.length === 0 || CONTROL.test(folder)) return false;
   if (selector === "*") return true;
-  if (selector.endsWith("/*")) {
-    const prefix = selector.slice(0, -1); // keeps trailing '/'
-    return folder.length > prefix.length && folder.startsWith(prefix);
+  const d = delimiter || null;
+  const path = canonInbox(folder, d ? [d] : []);
+  const prefixSel = selector.endsWith("/*");
+  const base = prefixSel ? selector.slice(0, -2) : selector;
+  // [selector text, separator that follows it for a prefix selector]
+  const variants: Array<[string, string]> = [[base, "/"]];
+  if (d && d !== "/") variants.push([base.replaceAll("/", d), d]);
+  for (const [text, sep] of variants) {
+    const t = canonInbox(text, d ? ["/", d] : ["/"]);
+    if (!prefixSel) { if (t === path) return true; continue; }
+    if (!d) continue; // flat folder: nothing is "under" anything
+    const prefix = t + sep;
+    if (path.length > prefix.length && path.startsWith(prefix)) return true;
   }
-  return selector === folder;
+  return false;
 }
 
 export interface RuleRow { id: string; client_id: string; mailbox_id: string; folder: string; operation: Operation; effect: Effect; created_at: string }

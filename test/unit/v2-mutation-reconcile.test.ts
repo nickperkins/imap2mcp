@@ -19,7 +19,9 @@ vi.mock("../../server/core/db/database.js", () => ({
 }));
 vi.mock("../../server/core/imap/mailboxes.js", () => ({ getMailboxCredentials: () => ({ host: "h", port: 993, user: "me@example.test", password: "p" }) }));
 vi.mock("../../server/core/sidecar/index.js", () => ({ sidecarEnabled: () => false, getSidecar: () => { throw new Error("no"); } }));
-vi.mock("../../server/core/mcp/backend.js", () => ({ getBackend: () => ({}) }));
+vi.mock("../../server/core/mcp/backend.js", () => ({
+  getBackend: () => ({ listFolders: async () => ["INBOX", "Archive", "Drafts"].map((path) => ({ path, delimiter: "/", flags: [] })) }),
+}));
 
 interface Fake {
   mailbox: { uidValidity: bigint };

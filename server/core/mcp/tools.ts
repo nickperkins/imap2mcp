@@ -14,6 +14,7 @@ import { getSidecar, sidecarEnabled } from "../sidecar/index.js";
 import { PolicyError, type TokenContext } from "../types.js";
 import { getBackend, type BodyResult, type Criteria, type FolderInfo, type Header, type ReadBackend } from "./backend.js";
 import { ToolError, isDefiniteRejection, normalizeError } from "./errors.js";
+import { delimiterLookup, resolveConfiguredFolder, resolveFolder, selectable } from "./folders.js";
 import { assertMailboxUsable } from "./reliability.js";
 import { htmlToText } from "./htmlToText.js";
 import { MAX_RAW_HEADER_BYTES, parseSecurity } from "./security.js";
@@ -117,17 +118,39 @@ async function findByMessageId(
   }));
 }
 
+// Policy is evaluated on a folder resolved from the server's list (exact path + its hierarchy delimiter), never on the
+// raw string a client sent: see ./folders.ts.
+const opAllowed = (ctx: TokenContext, mailbox: string, f: FolderInfo, op: Operation) =>
+  isOpAllowed(ctx, mailbox, f.path, op, undefined, f.delimiter);
+const assertFolderOp = (ctx: TokenContext, mailbox: string, f: FolderInfo, op: Operation) =>
+  assertOp(ctx, mailbox, f.path, op, undefined, f.delimiter);
+
 /**
- * Read-path gate for an explicit folder. No read-type access to the mailbox at all => FORBIDDEN (same as an unknown mailbox).
- * Otherwise a folder where any required op is denied answers EXACTLY like a nonexistent folder (existence oracle),
- * without touching the sidecar.
+ * Read-path gate for an explicit folder (undefined: the server has no such folder). No read-type access to the mailbox
+ * at all => FORBIDDEN (same as an unknown mailbox). Otherwise a folder where any required op is denied, and a folder
+ * that does not exist, answer EXACTLY alike (existence oracle), without touching the sidecar.
  */
-function assertFolderReadable(ctx: TokenContext, mailbox: string, folder: string, ops: Operation[]): void {
+function assertFolderReadable(ctx: TokenContext, mailbox: string, folder: FolderInfo | undefined, ops: Operation[]): asserts folder is FolderInfo {
   if (!mailboxHasAllow(ctx, mailbox, ops)) throw new PolicyError();
-  if (!ops.every((o) => isOpAllowed(ctx, mailbox, folder, o))) {
+  if (!folder || !ops.every((o) => opAllowed(ctx, mailbox, folder, o))) {
     auditNote({ denied: true }); // policy-masked NOT_FOUND: the audit log records the truth
     throw new ToolError("NOT_FOUND", "Folder not found");
   }
+}
+
+/** Resolve a client-supplied folder for reading and gate it. The mail server is not contacted without mailbox-level access. */
+async function resolveReadable(ctx: TokenContext, mailbox: string, name: string, ops: Operation[]): Promise<FolderInfo> {
+  const folder = mailboxHasAllow(ctx, mailbox, ops) ? await resolveFolder(mailbox, name) : undefined;
+  assertFolderReadable(ctx, mailbox, folder, ops);
+  return folder;
+}
+
+/** Resolve a client-supplied folder for a write op. No mailbox-level access, or no such folder => FORBIDDEN, like a denied folder. */
+async function resolveForWrite(ctx: TokenContext, mailbox: string, name: string, op: Operation): Promise<FolderInfo> {
+  if (!mailboxHasAllow(ctx, mailbox, [op])) throw new PolicyError();
+  const folder = await resolveFolder(mailbox, name);
+  if (!folder) throw new PolicyError();
+  return folder;
 }
 
 // ---------- list_mailboxes ----------
@@ -150,19 +173,14 @@ export function listMailboxesTool(ctx: TokenContext) {
 
 // ---------- list_folders ----------
 const SPECIAL_USE = new Set(["\\Drafts", "\\Sent", "\\Trash", "\\Junk", "\\Archive", "\\All", "\\Flagged", "\\Important"]);
-const NOT_SELECTABLE = new Set(["\\noselect", "\\nonexistent"]);
 const READ_OPS: Operation[] = ["search", "read_headers", "read_body"];
-
-function selectable(f: FolderInfo): boolean {
-  return !f.flags.some((x) => NOT_SELECTABLE.has(x.toLowerCase()));
-}
 
 async function listFoldersImpl(ctx: TokenContext, a: { mailbox: string }) {
   // Mailbox-level gate before touching the sidecar: no rule reaching a scope => same answer as an unknown mailbox.
   if (!mailboxHasAllow(ctx, a.mailbox, READ_OPS)) throw new PolicyError();
   auditNote({ mailboxId: a.mailbox });
   const all = (await getBackend().listFolders(a.mailbox)).filter(selectable);
-  const allowed = new Set(filterAllowedFolders(ctx, a.mailbox, READ_OPS, all.map((f) => f.path)));
+  const allowed = new Set(filterAllowedFolders(ctx, a.mailbox, READ_OPS, all.map((f) => f.path), undefined, delimiterLookup(all)));
   const visible = all.filter((f) => allowed.has(f.path));
   if (visible.length === 0) throw new PolicyError(); // no readable folders: indistinguishable from no access
   return {
@@ -280,28 +298,24 @@ async function searchMessagesImpl(ctx: TokenContext, a: SearchArgs) {
     ref: { mailbox: a.mailbox, folder, uidValidity: h.uidValidity, uid: h.uid },
     subject: h.subject, from: h.from, to: h.to, date: h.date, flags: h.flags, size: h.size,
   });
-  // Authorization is evaluated again AFTER the data came back (revocation between check and result).
-  const stillReadable = (folder: string) =>
-    isOpAllowed(ctx, a.mailbox, folder, "search") && isOpAllowed(ctx, a.mailbox, folder, "read_headers");
-
   if (a.folder !== undefined) {
-    // Single folder: denied => FORBIDDEN before the sidecar is touched (no existence/count leak).
-    assertFolderReadable(ctx, a.mailbox, a.folder, ["search", "read_headers"]);
+    // Single folder: denied or nonexistent => NOT_FOUND before the sidecar is touched (no existence/count leak).
+    const folder = await resolveReadable(ctx, a.mailbox, a.folder, ["search", "read_headers"]);
     let before: number | undefined;
     if (a.cursor !== undefined) {
       if (typeof a.cursor !== "number") throw new ToolError("INVALID_INPUT", "Invalid cursor for a single-folder search");
       before = a.cursor;
     }
-    const r = await searchFolder(b, a.mailbox, a.folder, criteria, a.text, limit, before);
-    assertFolderReadable(ctx, a.mailbox, a.folder, ["search", "read_headers"]);
+    const r = await searchFolder(b, a.mailbox, folder.path, criteria, a.text, limit, before);
+    assertFolderReadable(ctx, a.mailbox, folder, ["search", "read_headers"]);
     const items = r.items.slice(0, limit);
-    const total = await countMatches(b, a.mailbox, a.folder, criteria, a.text);
-    assertFolderReadable(ctx, a.mailbox, a.folder, ["search", "read_headers"]);
-    auditNote({ mailboxId: a.mailbox, folder: a.folder, uidValidity: r.uidValidity, uids: items.map((h) => h.uid) });
+    const total = await countMatches(b, a.mailbox, folder.path, criteria, a.text);
+    assertFolderReadable(ctx, a.mailbox, folder, ["search", "read_headers"]);
+    auditNote({ mailboxId: a.mailbox, folder: folder.path, uidValidity: r.uidValidity, uids: items.map((h) => h.uid) });
     return {
       limit,
       total,
-      messages: items.map((h) => msg(h, a.folder!)),
+      messages: items.map((h) => msg(h, folder.path)),
       nextCursor: r.hasMore && items.length ? items[items.length - 1].uid : null,
     };
   }
@@ -310,9 +324,15 @@ async function searchMessagesImpl(ctx: TokenContext, a: SearchArgs) {
   if (!mailboxHasAllow(ctx, a.mailbox, ["search", "read_headers"])) throw new PolicyError();
   if (a.cursor !== undefined && typeof a.cursor !== "string") throw new ToolError("INVALID_INPUT", "Invalid cursor for a multi-folder search");
   const cursor = a.cursor !== undefined ? decodeCursor(a.cursor as string) : {};
-  const all = (await b.listFolders(a.mailbox)).filter(selectable).map((f) => f.path);
-  const folders = filterAllowedFolders(ctx, a.mailbox, ["search"], all).filter((f) => isOpAllowed(ctx, a.mailbox, f, "read_headers"));
+  const listed = (await b.listFolders(a.mailbox)).filter(selectable);
+  const delimiterOf = delimiterLookup(listed);
+  const folders = filterAllowedFolders(ctx, a.mailbox, ["search"], listed.map((f) => f.path), undefined, delimiterOf)
+    .filter((f) => isOpAllowed(ctx, a.mailbox, f, "read_headers", undefined, delimiterOf(f)));
   if (folders.length === 0) throw new PolicyError();
+  // Authorization is evaluated again AFTER the data came back (revocation between check and result).
+  const stillReadable = (folder: string) =>
+    isOpAllowed(ctx, a.mailbox, folder, "search", undefined, delimiterOf(folder))
+    && isOpAllowed(ctx, a.mailbox, folder, "read_headers", undefined, delimiterOf(folder));
 
   const active = folders.filter((f) => cursor[f] !== 0);
   const settled = await mapLimit(active, 4, (f) => searchFolder(b, a.mailbox, f, criteria, a.text, limit, cursor[f] || undefined));
@@ -386,13 +406,17 @@ function clipUtf8(s: string, max: number): string {
 export interface ReadMessageArgs { ref: MessageRef; include?: ("headers" | "body" | "security")[]; html?: "text" | "raw" }
 
 async function readMessageImpl(ctx: TokenContext, a: ReadMessageArgs) {
-  const { ref } = a;
-  auditNote({ mailboxId: ref.mailbox, folder: ref.folder, uidValidity: ref.uidValidity, uids: [ref.uid] });
+  auditNote({ mailboxId: a.ref.mailbox, folder: a.ref.folder, uidValidity: a.ref.uidValidity, uids: [a.ref.uid] });
+  // The client's folder string is resolved to the server's exact folder path; a name the server does not have is denied.
+  const folder = mailboxHasAllow(ctx, a.ref.mailbox, ["read_headers", "read_body"]) ? await resolveFolder(a.ref.mailbox, a.ref.folder) : undefined;
+  if (!folder) deniedRead(ctx, a.ref);
+  const ref: MessageRef = { ...a.ref, folder: folder.path };
+  auditNote({ folder: ref.folder });
   const want = new Set(a.include && a.include.length ? a.include : ["headers", "body"]);
-  const headers = want.has("headers") && isOpAllowed(ctx, ref.mailbox, ref.folder, "read_headers");
-  const body = want.has("body") && isOpAllowed(ctx, ref.mailbox, ref.folder, "read_body");
+  const headers = want.has("headers") && opAllowed(ctx, ref.mailbox, folder, "read_headers");
+  const body = want.has("body") && opAllowed(ctx, ref.mailbox, folder, "read_body");
   // security (Authentication-Results, Reply-To, ...) is parsed from the header block and needs read_headers only.
-  const wantSec = want.has("security") && isOpAllowed(ctx, ref.mailbox, ref.folder, "read_headers");
+  const wantSec = want.has("security") && opAllowed(ctx, ref.mailbox, folder, "read_headers");
   if (!headers && !body && !wantSec) deniedRead(ctx, ref);
   const b = getBackend();
 
@@ -425,9 +449,9 @@ async function readMessageImpl(ctx: TokenContext, a: ReadMessageArgs) {
   }
 
   // Recheck after the data arrived: revocation in the meantime withholds the corresponding part.
-  const headersOut = headers && isOpAllowed(ctx, ref.mailbox, ref.folder, "read_headers") ? h : undefined;
-  const bodyOut = body && isOpAllowed(ctx, ref.mailbox, ref.folder, "read_body") ? bodyRes : undefined;
-  const secOut = wantSec && secRaw !== undefined && isOpAllowed(ctx, ref.mailbox, ref.folder, "read_headers") ? secRaw : undefined;
+  const headersOut = headers && opAllowed(ctx, ref.mailbox, folder, "read_headers") ? h : undefined;
+  const bodyOut = body && opAllowed(ctx, ref.mailbox, folder, "read_body") ? bodyRes : undefined;
+  const secOut = wantSec && secRaw !== undefined && opAllowed(ctx, ref.mailbox, folder, "read_headers") ? secRaw : undefined;
   if (!headersOut && !bodyOut && secOut === undefined) deniedRead(ctx, ref);
 
   const out: Record<string, unknown> = { ref };
@@ -466,12 +490,14 @@ export interface AttachmentOut {
 
 /** Attachments are part of the message body: reading one needs read_body on the folder, like read_message. */
 async function getAttachmentImpl(ctx: TokenContext, a: { ref: MessageRef; part: string }): Promise<AttachmentOut> {
-  const { ref } = a;
-  auditNote({ mailboxId: ref.mailbox, folder: ref.folder, uidValidity: ref.uidValidity, uids: [ref.uid] });
-  if (!isOpAllowed(ctx, ref.mailbox, ref.folder, "read_body")) deniedRead(ctx, ref);
+  auditNote({ mailboxId: a.ref.mailbox, folder: a.ref.folder, uidValidity: a.ref.uidValidity, uids: [a.ref.uid] });
+  const folder = mailboxHasAllow(ctx, a.ref.mailbox, ["read_body"]) ? await resolveFolder(a.ref.mailbox, a.ref.folder) : undefined;
+  if (!folder || !opAllowed(ctx, a.ref.mailbox, folder, "read_body")) deniedRead(ctx, a.ref);
+  const ref: MessageRef = { ...a.ref, folder: folder.path };
+  auditNote({ folder: ref.folder });
   const r = await getBackend().fetchAttachment(ref.mailbox, ref.folder, ref.uidValidity, ref.uid, a.part, MAX_ATTACHMENT_BYTES);
   // Recheck after the data arrived: a revocation in the meantime withholds it.
-  if (!isOpAllowed(ctx, ref.mailbox, ref.folder, "read_body")) deniedRead(ctx, ref);
+  if (!opAllowed(ctx, ref.mailbox, folder, "read_body")) deniedRead(ctx, ref);
   if (!r.found || !r.attachment) throw new ToolError("NOT_FOUND", "Attachment not found; use a part listed in read_message attachments");
   if (r.tooLarge || !r.data) {
     throw new ToolError("UNSUPPORTED", `Attachment is larger than ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB and cannot be returned`,
@@ -491,10 +517,13 @@ function build(opts: ConstructorParameters<typeof MailComposer>[0]): Promise<Buf
 
 async function createDraftImpl(ctx: TokenContext, a: DraftArgs) {
   const row = getDb().prepare("SELECT drafts_folder FROM mailboxes WHERE id = ?").get(a.mailbox) as { drafts_folder: string | null } | undefined;
-  const folder = row?.drafts_folder;
+  const configured = row?.drafts_folder;
   // `draft` is evaluated against the mailbox's configured Drafts folder; an unconfigured/unknown mailbox is just denied.
-  if (!folder) { if (!mailboxHasAllow(ctx, a.mailbox, ["draft"])) throw new PolicyError(); throw new ToolError("INVALID_INPUT", "No Drafts folder is configured for this mailbox"); }
-  assertOp(ctx, a.mailbox, folder, "draft");
+  if (!mailboxHasAllow(ctx, a.mailbox, ["draft"])) throw new PolicyError(); // also gates the folder-list request below
+  if (!configured) throw new ToolError("INVALID_INPUT", "No Drafts folder is configured for this mailbox");
+  const target = await resolveConfiguredFolder(a.mailbox, configured);
+  const folder = target.path;
+  assertFolderOp(ctx, a.mailbox, target, "draft");
   assertMailboxUsable(a.mailbox); // latched mailbox: answer AUTH_FAILED without contacting the server
   auditNote({ mailboxId: a.mailbox, folder });
 
@@ -516,8 +545,8 @@ async function createDraftImpl(ctx: TokenContext, a: DraftArgs) {
   /** Verify by Message-ID after an ambiguous failure. Policy is re-checked first: a revoked client must not read. */
   const reconcile = async () => {
     try {
-      assertOp(ctx, a.mailbox, folder, "draft");
-      const f = await findByMessageId(a.mailbox, folder, messageId, () => assertOp(ctx, a.mailbox, folder, "draft"));
+      assertFolderOp(ctx, a.mailbox, target, "draft");
+      const f = await findByMessageId(a.mailbox, folder, messageId, () => assertFolderOp(ctx, a.mailbox, target, "draft"));
       if (f.uids.length && f.uidValidity) return done(f.uidValidity, f.uids[f.uids.length - 1], folder, true);
     } catch (e) {
       log.warn("draft reconcile could not verify", { mailboxId: a.mailbox, errorCode: normalizeError(e, true).code });
@@ -529,7 +558,7 @@ async function createDraftImpl(ctx: TokenContext, a: DraftArgs) {
   let res: Awaited<ReturnType<ImapFlow["append"]>>;
   try {
     res = await withImap(a.mailbox, (c) => {
-      assertOp(ctx, a.mailbox, folder, "draft"); // recheck immediately before the write executes
+      assertFolderOp(ctx, a.mailbox, target, "draft"); // recheck immediately before the write executes
       return c.append(folder, raw, ["\\Draft"]);
     }, { timeoutMs: writeTimeoutMs() });
   } catch (e) {
@@ -555,10 +584,20 @@ async function createDraftImpl(ctx: TokenContext, a: DraftArgs) {
 }
 
 // ---------- move_message ----------
+/** A move needs `move` on the source AND the destination folder, same mailbox. */
+function assertMoveAllowed(ctx: TokenContext, mailbox: string, src: FolderInfo, dst: FolderInfo): void {
+  assertFolderOp(ctx, mailbox, src, "move");
+  assertFolderOp(ctx, mailbox, dst, "move");
+}
+
 async function moveMessageImpl(ctx: TokenContext, a: { ref: MessageRef; destination: string }) {
-  const { ref, destination } = a;
-  assertOp(ctx, ref.mailbox, ref.folder, "move"); // source AND destination folder, same mailbox
-  assertOp(ctx, ref.mailbox, destination, "move");
+  // Both names are resolved to the server's exact folder paths first; a name the server does not have is denied.
+  const src = await resolveForWrite(ctx, a.ref.mailbox, a.ref.folder, "move");
+  const dst = await resolveForWrite(ctx, a.ref.mailbox, a.destination, "move");
+  const ref: MessageRef = { ...a.ref, folder: src.path };
+  const destination = dst.path;
+  const assertMovable = () => assertMoveAllowed(ctx, ref.mailbox, src, dst);
+  assertMovable();
   if (destination === ref.folder) throw new ToolError("INVALID_INPUT", "Destination equals source folder");
   assertMailboxUsable(ref.mailbox);
   auditNote({ mailboxId: ref.mailbox, folder: ref.folder, uidValidity: ref.uidValidity, uids: [ref.uid] });
@@ -574,8 +613,7 @@ async function moveMessageImpl(ctx: TokenContext, a: { ref: MessageRef; destinat
         checkFresh(c, ref);
         const exists = await c.fetchOne(String(ref.uid), { uid: true }, { uid: true });
         if (!exists) throw new ToolError("NOT_FOUND", "Message not found");
-        assertOp(ctx, ref.mailbox, ref.folder, "move"); // recheck right before the write
-        assertOp(ctx, ref.mailbox, destination, "move");
+        assertMovable(); // recheck right before the write
         // Message-ID is only needed to verify the outcome if the connection fails mid-move (best effort).
         try { messageId = (await c.fetchOne(String(ref.uid), { envelope: true }, { uid: true }) || undefined)?.envelope?.messageId || undefined; } catch { /* reconcile will be inconclusive */ }
         const opts = { uid: true } as const;
@@ -608,7 +646,7 @@ async function moveMessageImpl(ctx: TokenContext, a: { ref: MessageRef; destinat
     }, { timeoutMs: writeTimeoutMs() });
   } catch (e) {
     if (!sent || !isAmbiguousWriteFailure(e)) throw writeError(e);
-    return await reconcileMove(ctx, ref, destination, messageId);
+    return await reconcileMove(ctx, ref, src, dst, messageId);
   } finally {
     if (sent) await invalidateAfterWrite(ref.mailbox, [ref.folder, destination]);
   }
@@ -619,7 +657,9 @@ async function moveMessageImpl(ctx: TokenContext, a: { ref: MessageRef; destinat
  * destination has the Message-ID and the source UID is gone => success (reconciled);
  * source still present and destination lacks it => UNKNOWN_OUTCOME with likelyNotApplied; anything else => UNKNOWN_OUTCOME.
  */
-async function reconcileMove(ctx: TokenContext, ref: MessageRef, destination: string, messageId: string | undefined) {
+async function reconcileMove(ctx: TokenContext, ref: MessageRef, src: FolderInfo, dst: FolderInfo, messageId: string | undefined) {
+  const destination = dst.path;
+  const assertMovable = () => assertMoveAllowed(ctx, ref.mailbox, src, dst);
   const unknown = (likelyNotApplied: boolean) => new ToolError("UNKNOWN_OUTCOME",
     likelyNotApplied
       ? "The move was probably not applied (the message is still in the source folder), but this could not be fully confirmed. It was not retried automatically."
@@ -627,22 +667,16 @@ async function reconcileMove(ctx: TokenContext, ref: MessageRef, destination: st
     likelyNotApplied ? { likelyNotApplied: true } : undefined, { retryable: false });
   try {
     // Policy is re-checked before EVERY reconcile read: a revocation mid-failure must not read.
-    assertOp(ctx, ref.mailbox, ref.folder, "move");
-    assertOp(ctx, ref.mailbox, destination, "move");
+    assertMovable();
     const srcState = await withImap(ref.mailbox, (c) => withFolder(c, ref.folder, true, async () => {
-      assertOp(ctx, ref.mailbox, ref.folder, "move");
-      assertOp(ctx, ref.mailbox, destination, "move");
+      assertMovable();
       if (uidValidityOf(c) !== ref.uidValidity) return "unknown" as const;
       const m = await c.fetchOne(String(ref.uid), { uid: true }, { uid: true });
       return m ? ("present" as const) : ("gone" as const);
     }));
     if (!messageId) throw unknown(false);
-    assertOp(ctx, ref.mailbox, ref.folder, "move");
-    assertOp(ctx, ref.mailbox, destination, "move");
-    const dest = await findByMessageId(ref.mailbox, destination, messageId, () => {
-      assertOp(ctx, ref.mailbox, ref.folder, "move");
-      assertOp(ctx, ref.mailbox, destination, "move");
-    });
+    assertMovable();
+    const dest = await findByMessageId(ref.mailbox, destination, messageId, assertMovable);
     if (dest.uids.length && srcState === "gone") {
       const uid = dest.uids[dest.uids.length - 1];
       auditNote({ reconciled: true });
@@ -688,17 +722,25 @@ async function setFlagsImpl(ctx: TokenContext, a: { refs: MessageRef[]; add?: st
   if (remove.some((f) => lower.has(f.toLowerCase()))) throw new ToolError("INVALID_INPUT", "A flag cannot be both added and removed");
   if (a.refs.length === 0 || a.refs.length > MAX_BATCH) throw new ToolError("INVALID_INPUT", `refs must contain 1..${MAX_BATCH} items`);
 
-  // Authorize every (mailbox, folder) up front: nothing is executed if any is denied.
+  // Resolve and authorize every (mailbox, folder) up front: nothing is executed if any is denied or unknown.
+  const resolved = new Map<string, FolderInfo>();
   for (const k of new Set(a.refs.map((r) => JSON.stringify([r.mailbox, r.folder])))) {
     const [m, f] = JSON.parse(k) as [string, string];
-    assertOp(ctx, m, f, "flag");
+    const folder = await resolveForWrite(ctx, m, f, "flag");
+    assertFolderOp(ctx, m, folder, "flag");
+    resolved.set(k, folder);
   }
   for (const m of new Set(a.refs.map((r) => r.mailbox))) assertMailboxUsable(m);
 
-  const groups = new Map<string, MessageRef[]>();
+  // Group by the resolved folder, so "inbox" and "INBOX" end up in one batch.
+  interface Group { mailbox: string; folder: FolderInfo; refs: MessageRef[] }
+  const groups = new Map<string, Group>();
   for (const r of a.refs) {
-    const k = JSON.stringify([r.mailbox, r.folder, r.uidValidity]);
-    groups.set(k, [...(groups.get(k) ?? []), r]);
+    const folder = resolved.get(JSON.stringify([r.mailbox, r.folder]))!;
+    const k = JSON.stringify([r.mailbox, folder.path, r.uidValidity]);
+    const g = groups.get(k) ?? { mailbox: r.mailbox, folder, refs: [] };
+    g.refs.push(r);
+    groups.set(k, g);
   }
   const outcomes: Outcome[] = [];
   const fail = (r: MessageRef, e: unknown) => {
@@ -709,12 +751,12 @@ async function setFlagsImpl(ctx: TokenContext, a: { refs: MessageRef[]; add?: st
     outcomes.push({ ref: r, status: "error", code: "UNKNOWN_OUTCOME", message: why });
 
   /** Ambiguous STORE failure: re-FETCH flags and compare with the desired state. Policy re-checked before the read. */
-  const reconcileGroup = async (refs: MessageRef[]) => {
-    const { mailbox, folder } = refs[0];
+  const reconcileGroup = async ({ mailbox, folder: target, refs }: Group) => {
+    const folder = target.path;
     const pending = () => { const d = new Set(outcomes.map((o) => o.ref)); return refs.filter((r) => !d.has(r)); };
     const why = "The connection failed or timed out while the flags were being changed and the result could not be verified; they may or may not have been applied. Not retried automatically.";
     try {
-      assertOp(ctx, mailbox, folder, "flag");
+      assertFolderOp(ctx, mailbox, target, "flag");
       const uids = [...new Set(pending().map((r) => r.uid))];
       const state = await withImap(mailbox, (c) => withFolder(c, folder, true, async () => {
         if (uidValidityOf(c) !== refs[0].uidValidity) return null;
@@ -736,12 +778,13 @@ async function setFlagsImpl(ctx: TokenContext, a: { refs: MessageRef[]; add?: st
     }
   };
 
-  for (const refs of groups.values()) {
-    const { mailbox, folder } = refs[0];
+  for (const group of groups.values()) {
+    const { mailbox, refs } = group;
+    const folder = group.folder.path;
     let attempted = false;
     let storeStarted = false;
     try {
-      assertOp(ctx, mailbox, folder, "flag"); // recheck immediately before execution
+      assertFolderOp(ctx, mailbox, group.folder, "flag"); // recheck immediately before execution
       attempted = true;
       await withImap(mailbox, (c) => withFolder(c, folder, false, async () => {
         try { checkFresh(c, refs[0]); } catch (e) { refs.forEach((r) => fail(r, e)); return; }
@@ -751,7 +794,7 @@ async function setFlagsImpl(ctx: TokenContext, a: { refs: MessageRef[]; add?: st
         const live = uids.filter((u) => present.has(u));
         for (const r of refs) if (!present.has(r.uid)) outcomes.push({ ref: r, status: "error", code: "NOT_FOUND", message: "Message not found" });
         if (live.length === 0) return;
-        assertOp(ctx, mailbox, folder, "flag"); // final recheck right before STORE
+        assertFolderOp(ctx, mailbox, group.folder, "flag"); // final recheck right before STORE
         const range = live.join(",");
         storeStarted = true;
         if (add.length) await strictWrite(c, "flag change", () => c.messageFlagsAdd(range, add, { uid: true }));
@@ -759,7 +802,7 @@ async function setFlagsImpl(ctx: TokenContext, a: { refs: MessageRef[]; add?: st
         for (const r of refs) if (present.has(r.uid)) outcomes.push({ ref: r, status: "ok" });
       }), { timeoutMs: writeTimeoutMs() });
     } catch (e) {
-      if (storeStarted && isAmbiguousWriteFailure(e)) await reconcileGroup(refs);
+      if (storeStarted && isAmbiguousWriteFailure(e)) await reconcileGroup(group);
       else {
         const done = new Set(outcomes.map((o) => o.ref));
         refs.filter((r) => !done.has(r)).forEach((r) => fail(r, e));
@@ -769,11 +812,10 @@ async function setFlagsImpl(ctx: TokenContext, a: { refs: MessageRef[]; add?: st
     }
   }
   const affected = outcomes.filter((o) => o.status === "ok").map((o) => o.ref);
-  const gk = new Set(a.refs.map((r) => JSON.stringify([r.mailbox, r.folder, r.uidValidity])));
   const first = a.refs[0];
   auditNote({
     mailboxId: first.mailbox,
-    ...(gk.size === 1 ? { folder: first.folder, uidValidity: first.uidValidity } : {}),
+    ...(groups.size === 1 ? { folder: [...groups.values()][0].folder.path, uidValidity: first.uidValidity } : {}),
     uids: affected.map((r) => r.uid),
   });
   return {
