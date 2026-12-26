@@ -147,8 +147,8 @@ services:
     volumes:
       - ./certs/private-ca.pem:/etc/ssl/private-ca.pem:ro
     environment:
-      NODE_EXTRA_CA_CERTS: /etc/ssl/private-ca.pem      # Node path (connection test, direct IMAP)
-      SIDECAR_EXTRA_CA_FILE: /etc/ssl/private-ca.pem    # Go sidecar (all normal tool calls)
+      NODE_EXTRA_CA_CERTS: /etc/ssl/private-ca.pem      # Node TLS: connection test, writes, and sidecar reads via the TLS relay (default)
+      SIDECAR_EXTRA_CA_FILE: /etc/ssl/private-ca.pem    # Go sidecar TLS, used only with IMAP_TLS_RELAY=off
 ```
 
 ```bash
