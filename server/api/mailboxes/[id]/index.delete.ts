@@ -13,7 +13,7 @@ export default defineEventHandler(async (event) => {
   if (typeof body.confirmLabel !== "string" || body.confirmLabel !== m.label) {
     apiError(400, "confirm_mismatch", "Type the mailbox label exactly to confirm");
   }
-  deleteMailbox(id);
+  await deleteMailbox(id); // also drops the password and live sessions from the sidecar and the Node pool
   setResponseStatus(event, 204);
   return null;
 });

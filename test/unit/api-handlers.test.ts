@@ -142,6 +142,31 @@ describe("mailboxes", () => {
     expect((await api("PATCH", "/api/mailboxes/nope", same)).status).toBe(404);
     expect((await api("POST", "/api/mailboxes/nope/retry")).status).toBe(404);
   });
+  it("PATCH: a new host, port or username needs the password again; label and host-case edits do not", async () => {
+    const { getDb } = await import("../../server/core/db/database.js");
+    const row = () => getDb().prepare("SELECT label, imap_host, imap_port, imap_username, imap_password_enc, drafts_folder FROM mailboxes WHERE id=?").get(mailboxId) as Record<string, unknown>;
+    const same = { label: "Work2", host: "localhost", port: fake?.port ?? 993, username: "alice" };
+    const before = row();
+    for (const change of [{ host: "imap.attacker.example" }, { port: 143 }, { username: "bob" }, { host: "imap.attacker.example", password: "" }]) {
+      const r = await api("PATCH", `/api/mailboxes/${mailboxId}`, { ...same, label: "changed", ...change });
+      expect([r.status, r.json.error.code, r.json.error.message], JSON.stringify(change)).toEqual([400, "validation", "Enter the password again when you change the host, port or username"]);
+    }
+    expect(row(), "a rejected edit must not touch the row").toEqual(before);
+    expect((await api("PATCH", "/api/mailboxes/nope", { ...same, host: "elsewhere.example" })).status).toBe(404);
+
+    let r = await api("PATCH", `/api/mailboxes/${mailboxId}`, { ...same, label: "Renamed" });
+    expect([r.status, r.json.label]).toEqual([200, "Renamed"]);
+    r = await api("PATCH", `/api/mailboxes/${mailboxId}`, { ...same, host: " LOCALHOST " });
+    expect([r.status, r.json.host, r.json.draftsFolder], "host case and padding are not a change").toEqual([200, "localhost", "Drafts"]);
+    expect(row().imap_password_enc).toBe(before.imap_password_enc);
+
+    r = await api("PATCH", `/api/mailboxes/${mailboxId}`, { ...same, host: "imap.example.test", password: "pw-alice" });
+    expect([r.status, r.json.host, r.json.draftsFolder]).toEqual([200, "imap.example.test", null]);
+    expect(row().imap_password_enc).not.toBe(before.imap_password_enc);
+    r = await api("PATCH", `/api/mailboxes/${mailboxId}`, { ...same, password: "pw-alice" }); // back to the fake server
+    expect([r.status, r.json.host]).toEqual([200, "localhost"]);
+    getDb().prepare("UPDATE mailboxes SET drafts_folder='Drafts' WHERE id=?").run(mailboxId);
+  });
   it.skipIf(!haveCert)("test + drafts folder against the fake IMAP server", async () => {
     const t = await api("POST", `/api/mailboxes/${mailboxId}/test`);
     expect(t.json).toMatchObject({ ok: true, folders: ["Archive", "Drafts", "INBOX"] });
