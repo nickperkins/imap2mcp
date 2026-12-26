@@ -29,6 +29,13 @@
       "when": 1797141513681,
       "tag": "0003_oauth_token_family",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1798250871449,
+      "tag": "0004_admin_session_epoch",
+      "breakpoints": true
     }
   ]
 }

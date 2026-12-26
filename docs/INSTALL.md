@@ -122,7 +122,7 @@ On the first start without an admin the log shows a one-time token:
 docker compose logs imap-bridge | grep -A1 "bootstrap token"
 ```
 
-Open `https://mcp.example.com/setup`, paste the token and choose the admin password (at least 12 characters). After that `/setup` returns 404 permanently; there is no reset route (see RECOVERY.md for the offline procedure). To pick the token yourself, set `ADMIN_BOOTSTRAP_TOKEN` in `.env` before the first start and remove it afterwards. Treat the first-run log as sensitive until setup is done.
+Open `https://mcp.example.com/setup`, paste the token and choose the admin password (at least 12 characters). After that `/setup` returns 404 permanently; there is no reset route (see RECOVERY.md for the offline procedure). To pick the token yourself, set `ADMIN_BOOTSTRAP_TOKEN` (at least 32 characters) in `.env` before the first start and remove it afterwards. Treat the first-run log as sensitive until setup is done.
 
 Sign in at `/login`. `GET /` redirects to the dashboard (`/dashboard`), which sends you to `/login` (or to `/setup` before the first admin exists) when you are not signed in.
 
@@ -132,7 +132,7 @@ Sign in at `/login`. `GET /` redirects to the dashboard (`/dashboard`), which se
 2. On the mailbox page press **Test connection**. A success shows the server's folders.
 3. Pick the **Drafts folder** and **Save Drafts folder**. `create_draft` only ever writes there; without it, draft grants are disabled.
 
-After saving, the mailbox page shows the connection status **unknown**. It stays that way until the bridge has actually connected (first successful tool call or connection test); it is not an error. The admin session is a sealed (encrypted and signed) cookie, so a restart or a recreated container does not sign you out; it ends after 24 hours, on logout, or when `SESSION_SECRET` changes (OAuth tokens are unaffected by any of this).
+After saving, the mailbox page shows the connection status **unknown**. It stays that way until the bridge has actually connected (first successful tool call or connection test); it is not an error. The admin session is a sealed (encrypted and signed) cookie, so a restart or a recreated container does not sign you out; it ends after 24 hours, on logout (which signs out every browser), when the owner password is reset, or when `SESSION_SECRET` changes (OAuth tokens are unaffected by any of this).
 
 If the test says the host resolves to a private address, add the exact host name to `ALLOW_PRIVATE_HOSTS` in `.env` and apply it with `docker compose up -d`.
 

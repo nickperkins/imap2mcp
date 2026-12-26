@@ -278,7 +278,7 @@ export interface Bare {
 }
 export async function createBare(o: { env?: Record<string, string | undefined> } = {}): Promise<Bare> {
   const work = makeWorkdir();
-  const bootstrap = "bootstrap-" + randomBytes(10).toString("hex");
+  const bootstrap = "bootstrap-" + randomBytes(16).toString("hex");
   const env = { ADMIN_BOOTSTRAP_TOKEN: bootstrap, ...o.env };
   const bare: Bare = {
     work, bootstrap, srv: await startServer({ work, env }), base: "",

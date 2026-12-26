@@ -3,7 +3,8 @@ import { createServer, type Server } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { randomBytes } from "node:crypto";
+import { randomBytes, scryptSync } from "node:crypto";
+import { hashPassword, verifyPassword } from "../../server/core/auth/password";
 
 /** Real h3 app (createApp + toNodeListener) wired exactly like Nitro does: middleware in file order, then the handlers. */
 async function boot(env: Record<string, string>) {
@@ -28,7 +29,7 @@ async function boot(env: Record<string, string>) {
   };
   const { requireAdmin } = await import("../../server/utils/requireAdmin");
   const { initBootstrap } = await import("../../server/utils/bootstrap");
-  const { closeDb } = await import("../../server/core/db/database");
+  const { closeDb, getDb } = await import("../../server/core/db/database");
   const { setLogSink } = await import("../../server/core/log");
   const { readJsonBody } = await import("../../server/utils/readJson");
 
@@ -55,7 +56,7 @@ async function boot(env: Record<string, string>) {
   const spy = vi.spyOn(process.stdout, "write").mockImplementation(((c: string | Uint8Array) => { stdout.push(String(c)); return true; }) as never);
 
   return {
-    base, lines, stdout, initBootstrap,
+    base, lines, stdout, initBootstrap, db: getDb,
     async stop() {
       spy.mockRestore(); setLogSink(null);
       await new Promise((r) => server.close(r)); server.closeAllConnections();
@@ -97,11 +98,17 @@ class Client {
     return j;
   }
 }
+/** A hash in the format of the previous release (scrypt N=2^15). */
+function legacyHash(password: string): string {
+  const salt = randomBytes(16);
+  const h = scryptSync(password, salt, 64, { N: 1 << 15, r: 8, p: 1, maxmem: 128 * (1 << 15) * 8 * 2 });
+  return `scrypt$32768$8$1$${salt.toString("base64")}$${h.toString("base64")}`;
+}
 const err = async (r: Response) => ((await r.json()) as { error: { code: string; message: string } }).error;
 
 describe("admin auth over h3 (setup, login, logout, CSRF, headers)", () => {
   let t: Awaited<ReturnType<typeof boot>>;
-  const TOKEN = "bootstrap-" + randomBytes(8).toString("hex");
+  const TOKEN = "bootstrap-token-" + randomBytes(16).toString("hex");
   const PW = "Correct-Horse-" + randomBytes(4).toString("hex");
   beforeAll(async () => { t = await boot({ ADMIN_BOOTSTRAP_TOKEN: TOKEN }); });
   afterAll(async () => { await t.stop(); });
@@ -251,6 +258,85 @@ describe("admin auth over h3 (setup, login, logout, CSRF, headers)", () => {
     expect(second).not.toBe(first);
     expect((await new Client(t.base).req("GET", "/api/probe", { cookie: `imap2mcp.sid=${first}` })).status).toBe(401);
     expect((await new Client(t.base).req("GET", "/api/probe", { cookie: `imap2mcp.sid=${second}` })).status).toBe(200);
+  });
+
+  const signIn = async () => {
+    const c = new Client(t.base);
+    await c.session();
+    const r = await c.req("POST", "/api/login", { body: { password: PW } });
+    expect(r.status).toBe(204);
+    c.csrf = r.headers.get("x-csrf-token")!;
+    return c;
+  };
+  const probe = async (cookie: string) => (await new Client(t.base).req("GET", "/api/probe", { cookie: `imap2mcp.sid=${cookie}` })).status;
+
+  it("logout signs out every copy of every admin session, persistently; login afterwards works", async () => {
+    const a = await signIn(), b = await signIn(); // two browsers (a login does not end the other one)
+    const copyA = a.jar.get("imap2mcp.sid")!, copyB = b.jar.get("imap2mcp.sid")!;
+    expect(await probe(copyA)).toBe(200);
+    expect(await probe(copyB)).toBe(200);
+    const epoch = () => (t.db().prepare("SELECT session_epoch e FROM admin WHERE id = 1").get() as { e: number }).e;
+    const before = epoch();
+    expect((await a.req("POST", "/api/logout")).status).toBe(204);
+    expect(epoch()).toBe(before + 1); // stored in the database, not in process memory
+    expect(await probe(copyA)).toBe(401);
+    expect(await probe(copyB)).toBe(401);
+    expect((await b.session()).authenticated).toBe(false);
+    const again = await signIn();
+    expect((await again.req("GET", "/api/probe")).status).toBe(200);
+    expect(epoch()).toBe(before + 1); // logging in does not bump it
+  });
+
+  it("an anonymous or stale session cannot log the admin out", async () => {
+    const admin = await signIn();
+    const anon = new Client(t.base);
+    await anon.session();
+    expect((await anon.req("POST", "/api/logout")).status).toBe(204);
+    expect((await admin.req("GET", "/api/probe")).status).toBe(200);
+    // a logged-out cookie replayed with its own (still valid) CSRF token must not bump the epoch again
+    const old = await signIn();
+    const oldCookie = old.jar.get("imap2mcp.sid")!, oldCsrf = old.csrf;
+    expect((await old.req("POST", "/api/logout")).status).toBe(204);
+    const fresh = await signIn();
+    const e = () => (t.db().prepare("SELECT session_epoch e FROM admin WHERE id = 1").get() as { e: number }).e;
+    const before = e();
+    expect((await new Client(t.base).req("POST", "/api/logout", { cookie: `imap2mcp.sid=${oldCookie}`, csrf: oldCsrf })).status).toBe(204);
+    expect(e()).toBe(before);
+    expect((await fresh.req("GET", "/api/probe")).status).toBe(200);
+  });
+
+  it("a changed password hash invalidates existing sessions (password reset)", async () => {
+    const c = await signIn();
+    const cookie = c.jar.get("imap2mcp.sid")!;
+    expect(await probe(cookie)).toBe(200);
+    const original = (t.db().prepare("SELECT password_hash h FROM admin WHERE id = 1").get() as { h: string }).h;
+    t.db().prepare("UPDATE admin SET password_hash = ? WHERE id = 1").run(await hashPassword("A-completely-new-pw"));
+    expect(await probe(cookie)).toBe(401);
+    expect((await c.session()).authenticated).toBe(false);
+    t.db().prepare("UPDATE admin SET password_hash = ? WHERE id = 1").run(original);
+    expect((await signIn().then((x) => x.req("GET", "/api/probe"))).status).toBe(200);
+  });
+
+  it("a hash with the old scrypt cost (N=2^15) still verifies and is upgraded on login; the new session matches the new hash", async () => {
+    const old = legacyHash(PW);
+    t.db().prepare("UPDATE admin SET password_hash = ? WHERE id = 1").run(old);
+    expect(await verifyPassword(PW, old)).toBe(true);
+    const c = await signIn();
+    const stored = (t.db().prepare("SELECT password_hash h FROM admin WHERE id = 1").get() as { h: string }).h;
+    expect(stored).not.toBe(old);
+    expect(stored.split("$").slice(0, 4)).toEqual(["scrypt", String(1 << 17), "8", "1"]);
+    expect(await verifyPassword(PW, stored)).toBe(true);
+    expect((await c.req("GET", "/api/probe")).status).toBe(200); // pwf follows the upgraded hash
+    expect((await c.session()).authenticated).toBe(true);
+    // current hashes are left alone, and a wrong password never upgrades
+    await signIn();
+    expect((t.db().prepare("SELECT password_hash h FROM admin WHERE id = 1").get() as { h: string }).h).toBe(stored);
+    t.db().prepare("UPDATE admin SET password_hash = ? WHERE id = 1").run(old);
+    const wrong = new Client(t.base);
+    await wrong.session();
+    expect((await wrong.req("POST", "/api/login", { body: { password: "wrong-password-123" } })).status).toBe(401);
+    expect((t.db().prepare("SELECT password_hash h FROM admin WHERE id = 1").get() as { h: string }).h).toBe(old);
+    t.db().prepare("UPDATE admin SET password_hash = ? WHERE id = 1").run(stored);
   });
 
   it("a tampered cookie is just no session", async () => {

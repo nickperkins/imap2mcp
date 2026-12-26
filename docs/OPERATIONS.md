@@ -32,7 +32,7 @@ Step-by-step installation: `docs/INSTALL.md`. Upgrades and rollback: `docs/UPGRA
 | `REGISTRATION_MODE` | no | `dynamic` | `dynamic` (RFC 7591, grants nothing) or `admin` (clients created in the UI only). |
 | `DCR_ALLOWED_REDIRECT_URIS` | no | unset (any valid URI) | Comma list of exact redirect URIs that dynamic registration accepts, e.g. `https://claude.ai/api/mcp/auth_callback`. Other URIs are refused with `invalid_redirect_uri`. Without it, anyone can register a client with their own redirect URI and a name like "Claude", and send you the consent link. Entries must be valid redirect URIs (https, or http on localhost, no fragment) or the process exits at startup. Has no effect in `admin` mode. |
 | `ALLOW_PRIVATE_HOSTS` | no | empty | Comma list of mailbox host names allowed to resolve to private/loopback addresses (exact match). |
-| `ADMIN_BOOTSTRAP_TOKEN` | no | random, printed on first run | Fixed one-time `/setup` token. Unset it after setup. |
+| `ADMIN_BOOTSTRAP_TOKEN` | no | random, printed on first run | Fixed one-time `/setup` token, at least 32 characters (shorter values fail startup). Unset it after setup. |
 | `CORS_ORIGIN` | no | reflect | CORS origin for `/mcp` and the OAuth machine endpoints (never with credentials). |
 | `LOG_LEVEL` | no | `info` | `debug`, `info`, `warn`, `error`. JSON lines on stdout; secrets redacted centrally. |
 | `AUDIT_FAIL_MODE` | no | `closed` | `closed`: a tool call fails with `UNAVAILABLE` if its audit row cannot be written. `open`: log to stderr and continue (unaudited). |
@@ -53,7 +53,7 @@ The compose file forwards the variables it names (see `.env.example`); to set ot
 
 ## Web UI and sessions
 
-The admin UI is a single-page app (Nuxt, built into the image) served by the same process as the API, at `/login`, `/dashboard`, `/audit`, `/setup`, `/mailboxes/*`, `/clients/*` and `/oauth/authorize`; `GET /` redirects to `/dashboard`. It talks to a JSON API under `/api`. The admin session is a sealed cookie (`imap2mcp.sid`: encrypted and signed with `SESSION_SECRET`, `HttpOnly`, `SameSite=Lax`, `Secure` when `BASE_URL` is https, 24 h), so there is no server-side session store and a restart does not sign anyone out. Every state-changing `/api` request must be JSON and carry the per-session `X-CSRF-Token` header; the UI does this for you. Logging out retires the session in memory (a copied cookie of a logged-out session stops working until the process restarts, after which it is accepted again until its 24 h expiry).
+The admin UI is a single-page app (Nuxt, built into the image) served by the same process as the API, at `/login`, `/dashboard`, `/audit`, `/setup`, `/mailboxes/*`, `/clients/*` and `/oauth/authorize`; `GET /` redirects to `/dashboard`. It talks to a JSON API under `/api`. The admin session is a sealed cookie (`imap2mcp.sid`: encrypted and signed with `SESSION_SECRET`, `HttpOnly`, `SameSite=Lax`, `Secure` when `BASE_URL` is https, 24 h), so there is no server-side session store and a restart does not sign anyone out. Every state-changing `/api` request must be JSON and carry the per-session `X-CSRF-Token` header; the UI does this for you. Logging out signs the admin out everywhere: it bumps a counter in the database that every session cookie carries, so copied cookies stop working immediately and stay dead across restarts. Resetting the owner password (RECOVERY.md) and changing `SESSION_SECRET` also end every session.
 
 ## Health endpoints
 
