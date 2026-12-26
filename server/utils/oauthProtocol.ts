@@ -1,7 +1,8 @@
 import type { H3Event } from "h3";
 import { getHeader, setResponseHeader, setResponseStatus } from "h3";
 import { parse as parseQuery } from "node:querystring";
-import { createRateLimiter, clientIp, type RateLimiter } from "./rateLimit";
+import { getDb } from "../core/db/database";
+import { createRateLimiter, clientKey, type RateLimiter } from "./rateLimit";
 
 /** Body cap for every protocol endpoint (the old express.json / express.urlencoded limit). */
 export const PROTOCOL_BODY_LIMIT = 1024 * 1024;
@@ -78,29 +79,41 @@ export function oauthBodyError(event: H3Event, e: unknown): { error: string; err
 // ---- rate limiters (created lazily so importing this module never touches A's implementation at boot) ----
 
 const WINDOW_15_MIN = 15 * 60 * 1000;
-interface Limiters { tokenPerMinute: RateLimiter; tokenAndRevoke: RateLimiter; register: RateLimiter; health: RateLimiter }
+interface Limiters { tokenIp: RateLimiter; tokenClient: RateLimiter; register: RateLimiter; health: RateLimiter }
 let limiters: Limiters | undefined;
 
 export function protocolLimiters(): Limiters {
   if (!limiters) {
-    const key = (e: H3Event) => clientIp(e) || "unknown";
     limiters = {
-      // app.use("/oauth/token", createRateLimiter({60/min})) in the old index.ts
-      tokenPerMinute: createRateLimiter({ windowMs: 60_000, max: 60, key }),
-      // rateLimiter(60, 15 min) from oauth/token.ts: ONE counter shared by /oauth/token and /oauth/revoke
-      tokenAndRevoke: createRateLimiter({ windowMs: WINDOW_15_MIN, max: 60, key }),
+      // Coarse per-IP ceiling for /oauth/token and /oauth/revoke, checked before the body is read. Claude connectors
+      // call from Anthropic's shared egress ranges, which every Anthropic customer's connectors share, so this is
+      // deliberately far above one client's normal use; the real per-client limit is `tokenClient`.
+      tokenIp: createRateLimiter({ windowMs: WINDOW_15_MIN, max: 600 }),
+      // rateLimiter(60, 15 min) from oauth/token.ts: ONE counter shared by /oauth/token and /oauth/revoke, now keyed
+      // per known client_id (see tokenClientKey) so another tenant on the same egress cannot spend this client's budget
+      tokenClient: createRateLimiter({ windowMs: WINDOW_15_MIN, max: 60 }),
       // rateLimiter(20, 15 min) from oauth/register.ts
-      register: createRateLimiter({ windowMs: WINDOW_15_MIN, max: 20, key }),
+      register: createRateLimiter({ windowMs: WINDOW_15_MIN, max: 20 }),
       // healthRouter: 120/min
-      health: createRateLimiter({ windowMs: 60_000, max: 120, key }),
+      health: createRateLimiter({ windowMs: 60_000, max: 120 }),
     };
   }
   return limiters;
 }
 
+/**
+ * Limiter key for a parsed token/revoke body: `client:<id>` when the id belongs to a registered client, otherwise the
+ * caller's IP key. Unknown ids must not mint keys of their own, or random ids would both dodge the limit and grow the map.
+ */
+export function tokenClientKey(event: H3Event, body: Record<string, unknown>): string {
+  const id = body.client_id;
+  if (typeof id === "string" && id && id.length <= 256 && getDb().prepare("SELECT 1 FROM oauth_clients WHERE client_id = ?").get(id)) return `client:${id}`;
+  return clientKey(event);
+}
+
 /** Counts a hit; when over the limit sets 429 + Retry-After and returns true (the caller then returns `body`). */
-export function overLimit(event: H3Event, limiter: RateLimiter): boolean {
-  const r = limiter.hit(event);
+export function overLimit(event: H3Event, limiter: RateLimiter, key?: string): boolean {
+  const r = limiter.hit(event, key);
   if (!r.limited) return false;
   setResponseHeader(event, "Retry-After", r.retryAfter);
   setResponseStatus(event, 429);

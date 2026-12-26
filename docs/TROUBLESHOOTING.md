@@ -42,7 +42,7 @@ The container restarts automatically (`restart: unless-stopped`); `docker compos
 | Symptom | Cause and fix |
 |---|---|
 | Login works but cookies are not kept, or redirects go to `http://` | The proxy does not send `X-Forwarded-Proto: https`, or `BASE_URL` is `http://`. Use the example configs. |
-| Rate-limit `429` hits everyone at once | The proxy does not forward the client address (`X-Forwarded-For`), so all requests share the proxy's IP. |
+| Rate-limit `429` hits everyone at once | The proxy does not forward the client address (`X-Forwarded-For`), so all requests share the proxy's IP. Login can also answer 429 to everyone for up to 15 minutes after 50 failed attempts from any addresses (global ceiling); restarting the process clears it. |
 | MCP calls hang or arrive in one piece late | Response buffering in the proxy. Disable it (`flush_interval -1` / `proxy_buffering off`). |
 | `401` on every `/mcp` call after changing the domain | Tokens are bound to `BASE_URL`; clients must re-authorize. |
 | The admin UI shows a blank page or its files under `/_nuxt/` return 404 | The UI is built for the root path of the host. Serve the bridge at `https://host/` (no path prefix) and proxy every path, including `/_nuxt/*`, `/api/*` and `/oauth/authorize`, to the app. A blank page with a Content-Security-Policy error in the browser console usually means the proxy rewrote or injected HTML (the CSP allows only the app's own scripts). |
