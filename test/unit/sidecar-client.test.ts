@@ -100,6 +100,17 @@ describe("SidecarClient framing", () => {
 });
 
 describe("SidecarClient authentication failure", () => {
+  it("carries the structured error kind from data.kind and ignores unknown kinds", async () => {
+    onLine = (c, req) => {
+      const kind = req.method === "a" ? "NOT_FOUND" : "not-a-kind";
+      c.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32020, message: "x", data: { kind } } }) + "\n");
+    };
+    const cl = new SidecarClient({ socketPath: sockPath, secret: "<redacted>" });
+    await expect(cl.call("a")).rejects.toMatchObject({ code: -32020, kind: "NOT_FOUND" });
+    await expect(cl.call("b")).rejects.toMatchObject({ code: -32020, kind: undefined });
+    cl.close();
+  });
+
   it("surfaces -32001, drops the connection, and does not leak the secret in the error", async () => {
     onLine = (c, req) => {
       if (req.params.auth !== "right") {

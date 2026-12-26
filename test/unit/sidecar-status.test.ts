@@ -178,7 +178,7 @@ describe("SidecarService status / retry plumbing", () => {
   it("tracks opened mailboxes and remembers an open refused for bad credentials", async () => {
     let reject = true;
     const s = service((m, p) => {
-      if (m === "open" && p.mailboxId === "bad" && reject) throw new SidecarRpcError(-32020, "upstream authentication failed");
+      if (m === "open" && p.mailboxId === "bad" && reject) throw new SidecarRpcError(-32020, "upstream authentication failed", "AUTH_FAILED");
       return { ok: true };
     });
     await s.callMailbox("good", "listFolders");
@@ -196,7 +196,7 @@ describe("SidecarService status / retry plumbing", () => {
     let failing = true;
     const s = service((m, p) => {
       calls.push(`${m}:${String(p.mailboxId)}`);
-      if (m === "listFolders" && failing) throw new SidecarRpcError(-32020, "upstream authentication failed");
+      if (m === "listFolders" && failing) throw new SidecarRpcError(-32020, "upstream authentication failed", "AUTH_FAILED");
       return { ok: true };
     });
     await expect(s.callMailbox("a", "listFolders")).rejects.toBeInstanceOf(SidecarRpcError);
@@ -208,6 +208,18 @@ describe("SidecarService status / retry plumbing", () => {
     calls.length = 0;
     await s.callMailbox("a", "listFolders");
     expect(calls).toEqual(["listFolders:a"]); // healthy again: no retry on later calls
+  });
+
+  it("a sidecar error whose text says 'authentication failed' but whose kind is not AUTH_FAILED does not mark the mailbox auth-rejected", async () => {
+    const s = service((m) => {
+      if (m === "listFolders") throw new SidecarRpcError(-32020, "upstream error: imap: NO [NONEXISTENT] Mailbox doesn't exist: authentication failed", "NOT_FOUND");
+      return { ok: true };
+    });
+    await expect(s.callMailbox("a", "listFolders")).rejects.toBeInstanceOf(SidecarRpcError);
+    const calls: string[] = [];
+    (s.supervisor.client as unknown as { call: unknown }).call = vi.fn(async (m: string) => { calls.push(m); return { ok: true }; });
+    await s.callMailbox("a", "listFolders");
+    expect(calls).toEqual(["listFolders"]); // no `retry` first: the sidecar's login latch was never involved
   });
 
   it("retryMailbox() sends `retry` and forces the next call to re-open with the stored credentials", async () => {

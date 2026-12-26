@@ -31,7 +31,7 @@ describe("error taxonomy (docs/ERRORS.md)", () => {
     for (const e of [
       new ImapAuthError(), new ImapAuthError("x", true),
       imapErr({ authenticationFailed: true, serverResponseCode: "AUTHENTICATIONFAILED" }),
-      new SidecarRpcError(RPC_UPSTREAM, "upstream authentication failed"),
+      new SidecarRpcError(RPC_UPSTREAM, "upstream authentication failed", "AUTH_FAILED"),
     ]) {
       const t = normalizeError(e);
       expect(t.code).toBe("AUTH_FAILED");
@@ -45,22 +45,22 @@ describe("error taxonomy (docs/ERRORS.md)", () => {
       expect(normalizeError(imapErr({ serverResponseCode: "OVERQUOTA", responseStatus: "NO" }), mutating).code).toBe("QUOTA_EXCEEDED");
       expect(normalizeError(imapErr({ responseText: "[LIMIT] too many" , responseStatus: "NO" }), mutating).code).toBe("QUOTA_EXCEEDED");
     }
-    expect(normalizeError(new SidecarRpcError(RPC_UPSTREAM, "upstream error: NO [OVERQUOTA] mailbox full")).code).toBe("QUOTA_EXCEEDED");
+    expect(normalizeError(new SidecarRpcError(RPC_UPSTREAM, "upstream error: NO [OVERQUOTA] mailbox full", "QUOTA_EXCEEDED")).code).toBe("QUOTA_EXCEEDED");
   });
 
   it("[UNAVAILABLE] on select => FOLDER_UNAVAILABLE, nonexistent => NOT_FOUND", () => {
     expect(normalizeError(imapErr({ serverResponseCode: "UNAVAILABLE", responseStatus: "NO", command: "SELECT" })).code).toBe("FOLDER_UNAVAILABLE");
-    expect(normalizeError(new SidecarRpcError(RPC_UPSTREAM, "upstream error: NO [UNAVAILABLE] try later")).code).toBe("FOLDER_UNAVAILABLE");
+    expect(normalizeError(new SidecarRpcError(RPC_UPSTREAM, "upstream error: NO [UNAVAILABLE] try later", "FOLDER_UNAVAILABLE")).code).toBe("FOLDER_UNAVAILABLE");
     expect(normalizeError(imapErr({ mailboxMissing: true })).code).toBe("NOT_FOUND");
     expect(normalizeError(imapErr({ serverResponseCode: "NONEXISTENT" })).code).toBe("NOT_FOUND");
-    expect(normalizeError(new SidecarRpcError(RPC_UPSTREAM, "upstream error: no such mailbox")).code).toBe("NOT_FOUND");
+    expect(normalizeError(new SidecarRpcError(RPC_UPSTREAM, "upstream error: no such mailbox", "NOT_FOUND")).code).toBe("NOT_FOUND");
   });
 
   it("malformed replies => PROTOCOL_ERROR for reads, UNKNOWN_OUTCOME for writes", () => {
     const e = Object.assign(new SyntaxError("Unexpected token in server response"), {});
     expect(normalizeError(e).code).toBe("PROTOCOL_ERROR");
     expect(normalizeError(e).retryable).toBe(false);
-    expect(normalizeError(new SidecarRpcError(RPC_UPSTREAM, "upstream error: malformed response")).code).toBe("PROTOCOL_ERROR");
+    expect(normalizeError(new SidecarRpcError(RPC_UPSTREAM, "upstream error: malformed response", "PROTOCOL_ERROR")).code).toBe("PROTOCOL_ERROR");
     expect(normalizeError(e, true).code).toBe("UNKNOWN_OUTCOME");
   });
 
@@ -101,7 +101,7 @@ describe("error taxonomy (docs/ERRORS.md)", () => {
   });
 
   it("payload shape: {code,message,requestId,retryable,operatorAction?}; no hosts or server text leak", () => {
-    const t = normalizeError(new SidecarRpcError(RPC_UPSTREAM, "upstream error: imap.secret-host.example said NO [OVERQUOTA] for bob"));
+    const t = normalizeError(new SidecarRpcError(RPC_UPSTREAM, "upstream error: imap.secret-host.example said NO [OVERQUOTA] for bob", "QUOTA_EXCEEDED"));
     const p = errorPayload(t, "req-12345678");
     expect(Object.keys(p).sort()).toEqual(["code", "message", "operatorAction", "requestId", "retryable"]);
     expect(JSON.stringify(p)).not.toMatch(/secret-host|bob/);
