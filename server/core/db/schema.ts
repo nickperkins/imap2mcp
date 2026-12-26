@@ -68,20 +68,28 @@ export const oauthCodes = sqliteTable("oauth_codes", {
   codeChallenge: text("code_challenge").notNull(),
   expiresAt: text("expires_at").notNull(),
   used: integer("used").notNull().default(0),
+  /** Token family issued from this code, recorded at exchange so a replay can revoke it. NULL until exchanged. */
+  familyId: text("family_id"),
 });
 
-export const oauthTokens = sqliteTable("oauth_tokens", {
-  id: text("id").primaryKey(),
-  tokenHash: text("token_hash").notNull().unique(),
-  refreshHash: text("refresh_hash").unique(),
-  clientId: text("client_id").notNull().references(() => oauthClients.clientId, { onDelete: "cascade" }),
-  scopes: text("scopes").notNull(),
-  resource: text("resource").notNull(),
-  expiresAt: text("expires_at").notNull(),
-  refreshExpiresAt: text("refresh_expires_at"),
-  revoked: integer("revoked").notNull().default(0),
-  createdAt: text("created_at").notNull().default(now),
-});
+export const oauthTokens = sqliteTable(
+  "oauth_tokens",
+  {
+    id: text("id").primaryKey(),
+    tokenHash: text("token_hash").notNull().unique(),
+    refreshHash: text("refresh_hash").unique(),
+    clientId: text("client_id").notNull().references(() => oauthClients.clientId, { onDelete: "cascade" }),
+    scopes: text("scopes").notNull(),
+    resource: text("resource").notNull(),
+    expiresAt: text("expires_at").notNull(),
+    refreshExpiresAt: text("refresh_expires_at"),
+    revoked: integer("revoked").notNull().default(0),
+    createdAt: text("created_at").notNull().default(now),
+    /** Set at code exchange, copied on every refresh. NULL (rows from before families, API tokens) means "the row's own id". */
+    familyId: text("family_id"),
+  },
+  (t) => [index("oauth_tokens_family").on(t.familyId)],
+);
 
 export const AUDIT_OUTCOMES = ["ok", "denied", "failed", "unknown_outcome"] as const;
 

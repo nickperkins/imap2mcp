@@ -177,11 +177,6 @@ describe("protocol endpoints (built server)", () => {
       const tokens = (await t.json()) as any;
       expect(tokens).toMatchObject({ token_type: "Bearer", expires_in: 3600, scope: "mail:read mail:draft" });
 
-      // code is single use
-      const again = await tokenForm({ grant_type: "authorization_code", client_id: clientId, code, code_verifier: verifier, redirect_uri: "http://127.0.0.1:9/cb" });
-      expect(again.status).toBe(400);
-      expect(await again.json()).toMatchObject({ error: "invalid_grant", error_description: "Code already used" });
-
       // the access token authenticates a real MCP call
       const list = await fetch(`${s.base}/mcp`, { method: "POST", headers: { ...MCP_HEADERS, authorization: `Bearer ${tokens.access_token}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
       expect(list.status).toBe(200);
@@ -203,6 +198,27 @@ describe("protocol endpoints (built server)", () => {
       expect(reuse.status).toBe(400);
       const afterTheft = await fetch(`${s.base}/mcp`, { method: "POST", headers: { ...MCP_HEADERS, authorization: `Bearer ${rotated.access_token}` }, body: "{}" });
       expect(afterTheft.status).toBe(401);
+    });
+
+    it("replaying an authorization code is refused and revokes the tokens issued from it", async () => {
+      const { body: reg } = await register();
+      const clientId = reg.client_id as string;
+      const verifier = randomBytes(32).toString("base64url");
+      const code = mintCode(clientId, verifier, "mail:read mail:draft");
+      const exchangeCode = () => tokenForm({ grant_type: "authorization_code", client_id: clientId, code, code_verifier: verifier, redirect_uri: "http://127.0.0.1:9/cb" });
+      const callMcp = (accessToken: string) => fetch(`${s.base}/mcp`, { method: "POST", headers: { ...MCP_HEADERS, authorization: `Bearer ${accessToken}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
+
+      const tokens = (await (await exchangeCode()).json()) as any;
+      expect((await callMcp(tokens.access_token)).status).toBe(200);
+
+      // code is single use (RFC 6749 4.1.2): the replay fails and takes down what the first exchange issued
+      const again = await exchangeCode();
+      expect(again.status).toBe(400);
+      expect(await again.json()).toMatchObject({ error: "invalid_grant", error_description: "Code already used" });
+      expect((await callMcp(tokens.access_token)).status).toBe(401);
+      const refresh = await tokenForm({ grant_type: "refresh_token", client_id: clientId, refresh_token: tokens.refresh_token });
+      expect(refresh.status).toBe(400);
+      expect(await refresh.json()).toMatchObject({ error: "invalid_grant" });
     });
 
     it("revoke (form) kills the token for its owner only", async () => {
