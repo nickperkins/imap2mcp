@@ -5,6 +5,7 @@ package rpc
 import (
 	"bufio"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
@@ -45,6 +46,7 @@ type Server struct {
 	cfg     Config
 	eng     *engine.Engine
 	secret  [sha256.Size]byte
+	fpKey   []byte // keys credential fingerprints in logs; derived from the secret, see fingerprintKey
 	started time.Time
 
 	ln       net.Listener
@@ -66,7 +68,8 @@ func New(cfg Config, eng *engine.Engine) (*Server, error) {
 	}
 	s := &Server{cfg: cfg, eng: eng, started: time.Now(), conns: map[net.Conn]struct{}{}, inflight: make(chan struct{}, maxInflight)}
 	s.secret = sha256.Sum256([]byte(cfg.Secret))
-	s.cfg.Secret = "" // keep only the digest
+	s.fpKey = fingerprintKey(cfg.Secret)
+	s.cfg.Secret = "" // keep only the digest and the derived fingerprint key
 	return s, nil
 }
 
@@ -378,7 +381,7 @@ func (s *Server) call(ctx context.Context, method string, raw json.RawMessage) (
 		if err := parseParams(raw, &p); err != nil {
 			return nil, err
 		}
-		s.cfg.Logf("cred fingerprint where=sidecar-recv mailbox=%s %s", p.MailboxID, credFingerprint(p.User, p.Pass))
+		s.cfg.Logf("cred fingerprint where=sidecar-recv mailbox=%s %s", p.MailboxID, credFingerprint(s.fpKey, p.User, p.Pass))
 		if net.ParseIP(p.IP) == nil {
 			return nil, &engine.Error{Code: engine.CodeInvalidParams, Msg: "ip must be an IP address"}
 		}
@@ -624,11 +627,24 @@ func RSSBytes() int64 {
 	return int64(m.Sys)
 }
 
-// credFingerprint summarises a credential pair without revealing it.
-func credFingerprint(user, pass string) string {
-	sha8 := func(v string) string {
-		h := sha256.Sum256([]byte(v))
-		return fmt.Sprintf("%x", h[:4])
+// fingerprintLabel domain-separates the fingerprint key from the RPC secret it is derived from.
+const fingerprintLabel = "imap2mcp credential fingerprint v1"
+
+// fingerprintKey is HMAC-SHA256(secret, label). Node derives the same key from the secret it generated
+// (server/core/credFingerprint.ts), so its hand-off log line and our receive line carry equal values.
+func fingerprintKey(secret string) []byte {
+	m := hmac.New(sha256.New, []byte(secret))
+	m.Write([]byte(fingerprintLabel))
+	return m.Sum(nil)
+}
+
+// credFingerprint summarises a credential pair without revealing it: keyed HMACs (64 bits shown) rather than plain
+// hashes, so the log gives nobody a way to test password guesses offline. Must match credFingerprint in Node.
+func credFingerprint(key []byte, user, pass string) string {
+	fp := func(field, v string) string {
+		m := hmac.New(sha256.New, key)
+		m.Write([]byte(field + "\x00" + v))
+		return fmt.Sprintf("%x", m.Sum(nil)[:8])
 	}
 	ascii := true
 	for i := 0; i < len(pass); i++ {
@@ -637,6 +653,6 @@ func credFingerprint(user, pass string) string {
 			break
 		}
 	}
-	return fmt.Sprintf("user_len=%d user_sha=%s pass_len=%d pass_sha=%s user_trim=%t pass_trim=%t pass_ascii=%t",
-		len(user), sha8(user), len(pass), sha8(pass), user != strings.TrimSpace(user), pass != strings.TrimSpace(pass), ascii)
+	return fmt.Sprintf("user_fp=%s pass_fp=%s user_trim=%t pass_trim=%t pass_ascii=%t",
+		fp("user", user), fp("pass", pass), user != strings.TrimSpace(user), pass != strings.TrimSpace(pass), ascii)
 }
