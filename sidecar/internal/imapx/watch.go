@@ -3,6 +3,7 @@ package imapx
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/emersion/go-imap/v2"
@@ -25,19 +26,24 @@ const (
 // to wait for changes with IDLE or, when the server lacks IDLE, to poll with
 // NOOP. Every operation is bounded by a deadline.
 type Watch struct {
+	a       *Account
 	c       *imapclient.Client
 	events  chan struct{}
 	canIdle bool
 	timeout time.Duration
+
+	closeOnce sync.Once
 }
 
 // OpenWatch dials, logs in and EXAMINEs folder. opTimeout bounds each
-// individual protocol operation (connect, select, IDLE start/stop, NOOP).
+// individual protocol operation (connect, select, IDLE start/stop, NOOP). It
+// takes one of the account's MaxWatchConns watch slots, waiting for one within
+// opTimeout; the slot is given back when the watch is closed.
 func (a *Account) OpenWatch(ctx context.Context, folder string, opTimeout time.Duration) (*Watch, error) {
 	if opTimeout <= 0 {
 		opTimeout = 30 * time.Second
 	}
-	w := &Watch{events: make(chan struct{}, 1), timeout: opTimeout}
+	w := &Watch{a: a, events: make(chan struct{}, 1), timeout: opTimeout}
 	notify := func() {
 		select {
 		case w.events <- struct{}{}:
@@ -55,8 +61,12 @@ func (a *Account) OpenWatch(ctx context.Context, folder string, opTimeout time.D
 	}
 	dctx, cancel := context.WithTimeout(ctx, opTimeout)
 	defer cancel()
+	if err := a.reserve(dctx, &a.watching, MaxWatchConns); err != nil {
+		return nil, err
+	}
 	cl, err := a.dialClient(dctx, h)
 	if err != nil {
+		a.free(&a.watching)
 		return nil, err
 	}
 	w.c = cl
@@ -81,8 +91,16 @@ func (w *Watch) Events() <-chan struct{} { return w.events }
 // Closed is closed when the connection is gone.
 func (w *Watch) Closed() <-chan struct{} { return w.c.Closed() }
 
-// Close drops the connection without blocking.
-func (w *Watch) Close() { closeAsync(w.c) }
+// Close drops the connection without blocking and gives its watch slot back
+// once it is closed. It may be called more than once.
+func (w *Watch) Close() {
+	w.closeOnce.Do(func() {
+		go func() {
+			_ = w.c.Close()
+			w.a.free(&w.a.watching)
+		}()
+	})
+}
 
 // bounded runs fn with a deadline of w.timeout (and ctx); on expiry the
 // connection is closed so that a wedged library call returns.

@@ -261,3 +261,67 @@ func TestRefusedLoginIsLoggedWithServerReplyAndCooldownIsDeferred(t *testing.T) 
 		}
 	}
 }
+
+// Two opens of the same mailbox at once build two accounts that share the
+// mailbox's guard, so the server still sees one login attempt.
+func TestConcurrentOpensShareOneRefusedLogin(t *testing.T) {
+	srv := testimap.New(t)
+	e, _ := guardEngine(t, srv)
+	srv.SetRejectLogin(true)
+	srv.SetLoginDelay(100 * time.Millisecond) // both opens are waiting before the first answer
+	errs := make(chan error, 2)
+	for range 2 {
+		go func() { errs <- e.Open(ctx(), "mb1", creds(srv)) }()
+	}
+	for range 2 {
+		err := <-errs
+		assertCode(t, err, engine.CodeUpstream)
+		if !strings.Contains(err.Error(), "refused the login") {
+			t.Fatalf("open: %v", err)
+		}
+	}
+	if n := srv.Logins(); n != 1 {
+		t.Fatalf("%d login attempts for two opens, want 1", n)
+	}
+}
+
+// After a connection loss a burst of tool calls that all need a new connection
+// while the server refuses logins makes one attempt, one strike, and each call
+// gets the refusal error.
+func TestBurstAfterConnectionLossMakesOneLoginAttempt(t *testing.T) {
+	srv := testimap.New(t)
+	e, clk := guardEngine(t, srv)
+	open(t, e, srv)
+	srv.SetRejectLogin(true)
+	srv.SetLoginDelay(100 * time.Millisecond)
+	srv.DropAll()
+	logins := srv.Logins()
+
+	// The pooled connection is dead; calls until one has to log in (strike 1).
+	for i := 0; i < 5 && srv.Logins() == logins; i++ {
+		_, _ = e.ListFolders(ctx(), "mb1")
+	}
+	if n := srv.Logins(); n != logins+1 {
+		t.Fatalf("%d login attempts while probing, want 1", n-logins)
+	}
+
+	clk.Advance(time.Minute) // cooldown over: the next attempt is strike 2
+	const calls = 3          // within the connection limit, so every call waits for the login itself
+	errs := make(chan error, calls)
+	for range calls {
+		go func() { _, err := e.ListFolders(ctx(), "mb1"); errs <- err }()
+	}
+	for range calls {
+		err := <-errs
+		assertCode(t, err, engine.CodeUpstream)
+		if !strings.Contains(err.Error(), "refused the login") {
+			t.Fatalf("call: %v", err)
+		}
+	}
+	if n := srv.Logins(); n != logins+2 {
+		t.Fatalf("%d login attempts for the burst, want 1", n-logins-1)
+	}
+	if srv.MaxConcurrentLogins() != 1 {
+		t.Fatalf("%d logins in flight at once", srv.MaxConcurrentLogins())
+	}
+}
