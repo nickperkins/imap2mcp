@@ -189,6 +189,7 @@ describe.skipIf(!haveOpenssl)("startup fails closed on bad configuration", () =>
     ["no SESSION_SECRET", () => ({ SESSION_SECRET: "" })],
     ["short SESSION_SECRET", () => ({ SESSION_SECRET: "short" })],
     ["invalid REGISTRATION_MODE", () => ({ REGISTRATION_MODE: "open" })],
+    ["invalid DCR_ALLOWED_REDIRECT_URIS entry", () => ({ DCR_ALLOWED_REDIRECT_URIS: "http://evil.example/cb" })],
   ];
   it.each(cases)("refuses to start: %s", async (_name, mk) => {
     const w = makeWorkdir();

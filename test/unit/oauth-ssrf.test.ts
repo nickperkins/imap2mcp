@@ -56,3 +56,15 @@ describe("flag validation", () => {
   it("allows system flags and keywords", () => expect(validateFlags(["\\Seen", "\\Flagged", "Todo_1"])).toEqual(["\\Seen", "\\Flagged", "Todo_1"]));
   it.each(["\\Deleted", "\\RECENT", "\\Nope", "has space", "a(b", ""])("rejects %j", (f) => expect(() => validateFlags([f])).toThrow());
 });
+
+describe("DCR_ALLOWED_REDIRECT_URIS", () => {
+  const ok = { SESSION_SECRET: "s".repeat(32) };
+  it("is empty by default and parses a trimmed comma list", () => {
+    expect(loadConfig(ok).dcrAllowedRedirectUris).toEqual([]);
+    expect(loadConfig({ ...ok, DCR_ALLOWED_REDIRECT_URIS: " https://claude.ai/api/mcp/auth_callback , ,http://localhost:4000/cb" }).dcrAllowedRedirectUris)
+      .toEqual(["https://claude.ai/api/mcp/auth_callback", "http://localhost:4000/cb"]);
+  });
+  it.each(["http://evil.example/cb", "javascript:alert(1)", "https://x.example/cb#f", "nonsense"])("rejects entry %s at startup", (bad) => {
+    expect(() => loadConfig({ ...ok, DCR_ALLOWED_REDIRECT_URIS: `https://claude.ai/cb,${bad}` })).toThrow(ConfigError);
+  });
+});

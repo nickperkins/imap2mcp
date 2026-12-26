@@ -202,6 +202,29 @@ describe.skipIf(!haveOpenssl)("OAuth + Streamable HTTP", () => {
       const r = await fetch(`${s.base}/oauth/register`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: [uri] }) });
       expect(r.status).toBe(400);
     });
+    it("sanitises client_name (bidi, zero-width, control characters) and drops an all-invisible one", async () => {
+      const reg = async (client_name: string) => {
+        const r = await fetch(`${s.base}/oauth/register`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: [REDIRECT], client_name }) });
+        expect(r.status).toBe(201);
+        return (await r.json()) as { client_id: string; client_name?: string };
+      };
+      expect((await reg("Cl\u202Eau\u200Bde\u0007")).client_name).toBe("Claude");
+      const empty = await reg("\u202E\u200B");
+      expect(empty.client_name).toBeUndefined();
+      expect(s.srv.db().prepare("SELECT client_name FROM oauth_clients WHERE client_id = ?").get(empty.client_id)).toEqual({ client_name: null });
+    });
+    it("DCR_ALLOWED_REDIRECT_URIS limits dynamic registration to the listed redirect URIs", async () => {
+      const ALLOWED = "https://claude.ai/api/mcp/auth_callback";
+      const s2 = await createStack({ skipMailboxes: true, env: { DCR_ALLOWED_REDIRECT_URIS: ALLOWED } });
+      try {
+        const post = (uris: string[]) => fetch(`${s2.base}/oauth/register`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: uris, client_name: "Claude" }) });
+        expect((await post([ALLOWED])).status).toBe(201);
+        const off = await post(["https://attacker.example/cb"]);
+        expect(off.status).toBe(400);
+        expect(((await off.json()) as { error: string }).error).toBe("invalid_redirect_uri");
+        expect((await post([ALLOWED, "https://attacker.example/cb"])).status).toBe(400);
+      } finally { await s2.teardown(); }
+    });
     it("a registered client with no consent cannot reach any mailbox", async () => {
       const clientId = await registerClient(s.base);
       const c = await consent(s.admin, s.base, { clientId, grants: [], });

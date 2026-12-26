@@ -3,6 +3,7 @@ import { setResponseStatus } from "h3";
 import { getDb } from "~~/server/core/db/database";
 import { config } from "~~/server/core/config";
 import { validRedirectUri } from "~~/server/core/oauth/common";
+import { sanitizeClientName } from "../../utils/dto-common";
 import { notFoundBody, oauthBodyError, overLimit, protocolLimiters, readProtocolBody } from "../../utils/oauthProtocol";
 
 // RFC 7591 dynamic client registration. Public clients only; registration grants no mail access.
@@ -28,12 +29,20 @@ export default defineEventHandler(async (event) => {
       error_description: "redirect_uris must be 1-10 https URIs (http only for localhost loopback), no fragments",
     };
   }
+  const allowed = config.dcrAllowedRedirectUris;
+  if (allowed.length && !uris.every((u) => allowed.includes(u))) {
+    setResponseStatus(event, 400);
+    return {
+      error: "invalid_redirect_uri",
+      error_description: "redirect_uris must exactly match a redirect URI this server allows for dynamic registration",
+    };
+  }
   const method = body.token_endpoint_auth_method;
   if (method !== undefined && method !== "none") {
     setResponseStatus(event, 400);
     return { error: "invalid_client_metadata", error_description: "Only token_endpoint_auth_method=none is supported" };
   }
-  const name = typeof body.client_name === "string" ? body.client_name.slice(0, 100) : null;
+  const name = sanitizeClientName(body.client_name) || null;
   const clientId = randomUUID();
   getDb()
     .prepare("INSERT INTO oauth_clients (client_id, client_name, redirect_uris) VALUES (?, ?, ?)")
