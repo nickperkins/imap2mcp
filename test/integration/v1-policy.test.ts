@@ -67,6 +67,7 @@ describe.skipIf(!ok)("v1 policy end to end", () => {
   };
 
   describe("denied search-result leakage", () => {
+    const norm = (t: string, f: string) => t.replace(/"requestId":"[^"]*"/, '"requestId":"<R>"').split(f).join("<F>");
     const leakRules = [...allow("*", ...READ_OPS), ...deny("Archive", "search")];
 
     it("a folder-less search never returns, counts or contacts a folder where search is denied", async () => {
@@ -96,7 +97,6 @@ describe.skipIf(!ok)("v1 policy end to end", () => {
     });
 
     // requestId is unique per call by design (v2); every other byte of the payload must be identical.
-    const norm = (t: string, f: string) => t.replace(/"requestId":"[^"]*"/, '"requestId":"<R>"').split(f).join("<F>");
     it("an explicit search of a denied folder gives the same answer as a folder that does not exist", async () => {
       const c = await mk(leakRules);
       const denied = await c.mcp.call("search_messages", { mailbox: box, folder: "Archive", subject: "zebra" });
@@ -133,6 +133,41 @@ describe.skipIf(!ok)("v1 policy end to end", () => {
       const one = await c2.mcp.call("search_messages", { mailbox: box, folder: "Sent", subject: "zebra" });
       expect(one.text).not.toContain("sent headers");
       expect(one.isError || one.data.messages.length === 0).toBe(true);
+    });
+
+    it("text search with read_headers but no read_body: FORBIDDEN folder-less, same answer as a missing folder when explicit", async () => {
+      const c2 = await mk([...allow("*", "search", "read_headers"), ...deny("*", "read_body")], "nobodysearch");
+      s.fake.clearLog();
+      // No folder qualifies for body text: the same FORBIDDEN a client with no readable folder gets; no hits, no total.
+      const folderless = await c2.mcp.call("search_messages", { mailbox: box, text: "BODYSECRET" });
+      expect(folderless.isError, folderless.text).toBe(true);
+      expect(folderless.data.code).toBe("FORBIDDEN");
+      expect(folderless.text).not.toMatch(/BODYSECRET|SECRETSUBJECT|"total"/);
+      const explicit = await c2.mcp.call("search_messages", { mailbox: box, folder: "Archive", text: "BODYSECRET" });
+      const missing = await c2.mcp.call("search_messages", { mailbox: box, folder: "NoSuchFolderQ", text: "BODYSECRET" });
+      expect(explicit.isError && missing.isError).toBe(true);
+      expect(explicit.data.code).toBe(missing.data.code);
+      expect(norm(explicit.text, "Archive")).toBe(norm(missing.text, "NoSuchFolderQ"));
+      // the body was never matched on the server
+      expect(s.fake.commands.filter((x) => x.user === ALICE && /\bTEXT\b/i.test(x.line))).toEqual([]);
+    });
+
+    it("text search with read_body on one folder only hits and counts that folder", async () => {
+      const c2 = await mk([...allow("*", "search", "read_headers"), ...allow("INBOX", "read_body")], "bodyonA");
+      const r = await c2.mcp.call("search_messages", { mailbox: box, text: "zebra" });
+      expect(r.isError, r.text).toBe(false);
+      expect(r.data.messages.length).toBeGreaterThan(0);
+      expect(new Set(r.data.messages.map(folderOf))).toEqual(new Set(["INBOX"]));
+      expect(r.data.total).toBe(r.data.messages.length);
+      expect(r.text).not.toMatch(/SECRETSUBJECT|archive/i);
+      // positive control for the "no TEXT command reaches the server" assertion above: an allowed text search does send one
+      expect(s.fake.commands.some((x) => x.user === ALICE && /\bTEXT\b/i.test(x.line))).toBe(true);
+    });
+
+    it("subject search still works with read_headers but no read_body", async () => {
+      const c2 = await mk([...allow("*", "search", "read_headers"), ...deny("*", "read_body")], "nobodysubj");
+      const m = await find(c2, "Archive", "SECRETSUBJECT");
+      expect(m.subject).toContain("SECRETSUBJECT");
     });
 
     it("read_message returns headers but no body when read_body is denied", async () => {

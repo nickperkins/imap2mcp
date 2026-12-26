@@ -79,7 +79,8 @@ export function createMcpServer(ctx: TokenContext, opts: { requestId?: string } 
     description: `Search one folder, or all folders you may search when folder is omitted; returns headers only, newest first, max ${MAX_PAGE} per page. Pass nextCursor as cursor for the next page. Does not change read state.`,
     inputSchema: {
       mailbox: mailboxId, folder: folder.optional().describe("Omit to search every folder you are allowed to search"),
-      text: z.string().max(200).optional(), from: z.string().max(200).optional(),
+      text: z.string().max(200).optional().describe("Body text match; needs read_body as well as search and read_headers; folders without read_body are skipped (FORBIDDEN if none qualify)"),
+      from: z.string().max(200).optional(),
       to: z.string().max(200).optional(), subject: z.string().max(200).optional(),
       since: z.string().optional().describe("YYYY-MM-DD"), before: z.string().optional().describe("YYYY-MM-DD"),
       unseen: z.boolean().optional(), flagged: z.boolean().optional(),

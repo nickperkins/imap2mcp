@@ -298,19 +298,22 @@ async function searchMessagesImpl(ctx: TokenContext, a: SearchArgs) {
     ref: { mailbox: a.mailbox, folder, uidValidity: h.uidValidity, uid: h.uid },
     subject: h.subject, from: h.from, to: h.to, date: h.date, flags: h.flags, size: h.size,
   });
+  // Body text is matched by the server, so text search also needs read_body (otherwise hits and counts leak body content).
+  const needed: Operation[] = a.text ? ["search", "read_headers", "read_body"] : ["search", "read_headers"];
+
   if (a.folder !== undefined) {
     // Single folder: denied or nonexistent => NOT_FOUND before the sidecar is touched (no existence/count leak).
-    const folder = await resolveReadable(ctx, a.mailbox, a.folder, ["search", "read_headers"]);
+    const folder = await resolveReadable(ctx, a.mailbox, a.folder, needed);
     let before: number | undefined;
     if (a.cursor !== undefined) {
       if (typeof a.cursor !== "number") throw new ToolError("INVALID_INPUT", "Invalid cursor for a single-folder search");
       before = a.cursor;
     }
     const r = await searchFolder(b, a.mailbox, folder.path, criteria, a.text, limit, before);
-    assertFolderReadable(ctx, a.mailbox, folder, ["search", "read_headers"]);
+    assertFolderReadable(ctx, a.mailbox, folder, needed);
     const items = r.items.slice(0, limit);
     const total = await countMatches(b, a.mailbox, folder.path, criteria, a.text);
-    assertFolderReadable(ctx, a.mailbox, folder, ["search", "read_headers"]);
+    assertFolderReadable(ctx, a.mailbox, folder, needed);
     auditNote({ mailboxId: a.mailbox, folder: folder.path, uidValidity: r.uidValidity, uids: items.map((h) => h.uid) });
     return {
       limit,
@@ -326,13 +329,9 @@ async function searchMessagesImpl(ctx: TokenContext, a: SearchArgs) {
   const cursor = a.cursor !== undefined ? decodeCursor(a.cursor as string) : {};
   const listed = (await b.listFolders(a.mailbox)).filter(selectable);
   const delimiterOf = delimiterLookup(listed);
-  const folders = filterAllowedFolders(ctx, a.mailbox, ["search"], listed.map((f) => f.path), undefined, delimiterOf)
-    .filter((f) => isOpAllowed(ctx, a.mailbox, f, "read_headers", undefined, delimiterOf(f)));
+  const readable = (folder: string) => needed.every((o) => isOpAllowed(ctx, a.mailbox, folder, o, undefined, delimiterOf(folder)));
+  const folders = filterAllowedFolders(ctx, a.mailbox, ["search"], listed.map((f) => f.path), undefined, delimiterOf).filter(readable);
   if (folders.length === 0) throw new PolicyError();
-  // Authorization is evaluated again AFTER the data came back (revocation between check and result).
-  const stillReadable = (folder: string) =>
-    isOpAllowed(ctx, a.mailbox, folder, "search", undefined, delimiterOf(folder))
-    && isOpAllowed(ctx, a.mailbox, folder, "read_headers", undefined, delimiterOf(folder));
 
   const active = folders.filter((f) => cursor[f] !== 0);
   const settled = await mapLimit(active, 4, (f) => searchFolder(b, a.mailbox, f, criteria, a.text, limit, cursor[f] || undefined));
@@ -341,7 +340,8 @@ async function searchMessagesImpl(ctx: TokenContext, a: SearchArgs) {
   settled.forEach((s) => { if (s.status === "fulfilled") pages.push(s.value); else firstErr ??= s.reason; });
   if (pages.length === 0 && firstErr) throw firstErr;
 
-  const live = pages.filter((p) => stillReadable(p.folder));
+  // Authorization is evaluated again AFTER the data came back (revocation between check and result).
+  const live = pages.filter((p) => readable(p.folder));
   const heads = live.map((p) => ({ p, i: 0 }));
   const out: { h: Header; folder: string }[] = [];
   const taken = new Map<string, number>();
@@ -358,7 +358,7 @@ async function searchMessagesImpl(ctx: TokenContext, a: SearchArgs) {
   }
   // total over the folders that were allowed (and still are) only
   const totals = await mapLimit(live.map((p) => p.folder), 4, (f) => countMatches(b, a.mailbox, f, criteria, a.text));
-  const total = totals.reduce((n, t, i) => (t.status === "fulfilled" && stillReadable(live[i].folder) ? n + t.value : n), 0);
+  const total = totals.reduce((n, t, i) => (t.status === "fulfilled" && readable(live[i].folder) ? n + t.value : n), 0);
   const state: Record<string, number> = {};
   let more = false;
   for (const f of folders) {

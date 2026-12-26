@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Policy: client may search/read INBOX fully, "Work" headers only, never "Secret".
 const rules: Record<string, string[]> = {
@@ -96,6 +96,47 @@ describe("MCP read paths: policy before and after the backend", () => {
     const i = await readMessageTool(ctx, { ref: ref("INBOX"), include: ["body"] }) as any;
     expect(i.body).toBe("hello");
     expect(i.subject).toBeUndefined();
+  });
+
+  describe("text search needs read_body", () => {
+    // Work is headers-only: body text must not be matched there, even though its headers are readable.
+    const defaultSearchText = backend.searchText.getMockImplementation()!;
+    beforeEach(() => {
+      backend.searchText.mockImplementation(async (_m: string, folder: string) => ({ uidValidity: 7, uids: folder === "INBOX" ? [3, 1] : [2] }));
+    });
+    afterEach(() => { backend.searchText.mockImplementation(defaultSearchText); });
+
+    it("folder-less: headers-only folders are dropped and not counted", async () => {
+      const r = await searchMessagesTool(ctx, { mailbox: "mb", text: "code" }) as any;
+      expect(r.messages.map((m: any) => m.ref.folder + ":" + m.ref.uid)).toEqual(["INBOX:3", "INBOX:1"]);
+      expect(r.total).toBe(2);
+      expect(backend.searchText.mock.calls.map((c) => c[1])).not.toContain("Work");
+    });
+
+    it("single folder: headers-only folder answers like a denied folder, without any body search", async () => {
+      await expect(searchMessagesTool(ctx, { mailbox: "mb", folder: "Work", text: "code" })).rejects.toMatchObject({ code: "NOT_FOUND", message: "Folder not found" });
+      expect(backend.searchText).not.toHaveBeenCalled();
+    });
+
+    it("folder-less: when no folder has read_body the answer is FORBIDDEN and no body search runs", async () => {
+      const saved = rules.INBOX;
+      rules.INBOX = ["search", "read_headers"];
+      try {
+        await expect(searchMessagesTool(ctx, { mailbox: "mb", text: "code" })).rejects.toMatchObject({ code: "FORBIDDEN" });
+        expect(backend.searchText).not.toHaveBeenCalled();
+      } finally { rules.INBOX = saved; }
+    });
+
+    it("header criteria on the same headers-only folder still work", async () => {
+      const r = await searchMessagesTool(ctx, { mailbox: "mb", folder: "Work", subject: "s2" }) as any;
+      expect(r.messages.map((m: any) => m.ref.uid)).toEqual([2]);
+    });
+
+    it("with read_body allowed, text search is unchanged", async () => {
+      const r = await searchMessagesTool(ctx, { mailbox: "mb", folder: "INBOX", text: "code" }) as any;
+      expect(r.messages.map((m: any) => m.ref.uid)).toEqual([3, 1]);
+      expect(r.total).toBe(2);
+    });
   });
 
   it("stale uidValidity surfaces as STALE_REFERENCE", async () => {
